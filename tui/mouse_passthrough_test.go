@@ -113,7 +113,9 @@ func TestWrapView_MouseModeFollowsPassthrough(t *testing.T) {
 // 切换穿透时必须清掉选区/拖拽态:穿透打开后收不到任何鼠标事件,
 // 若此刻正拖着选区,MouseReleaseMsg 永远不会来,高亮会一直卡在屏幕上。
 func TestToggleMousePassthrough_ClearsDragState(t *testing.T) {
-	t.Setenv("HOME", t.TempDir()) // metaUpdate 会落盘,重定向 HOME 免得动到真实 ~/.axoncode/meta.json
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome) // metaUpdate 会落盘,重定向 HOME 免得动到真实 ~/.axoncode/meta.json
+	t.Setenv("USERPROFILE", testHome)
 	m := initModel()
 	m.selecting = true
 	m.inputSelecting = true

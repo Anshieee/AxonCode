@@ -1,17 +1,89 @@
 package tui
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"axoncode/agent"
 	"axoncode/config"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
+
+func TestSetupModelFetchIgnoresChangedEndpoint(t *testing.T) {
+	m := openCustomSetupForTest(100, 30)
+	m.setupCustomFields[fCustomFlashBaseURL].SetValue("https://old.example/v1")
+	m.triggerSetupModelFetch(fCustomFlashModel, false)
+	result := setupModelsFetchedMsg{
+		gen: m.setupModelFetchGen, fieldIdx: fCustomFlashModel,
+		cacheKey: "https://old.example/v1\x00", models: []string{"old-model"},
+	}
+	m.setupCustomFields[fCustomFlashBaseURL].SetValue("https://new.example/v1")
+	m.handleSetupModelsFetched(result)
+	if m.setupModelPickerOpen || m.setupModelFetching {
+		t.Fatal("a result for the previous URL must not open the picker")
+	}
+}
+
+func TestSetupCachedSelectionSupersedesInFlightFetch(t *testing.T) {
+	m := openCustomSetupForTest(100, 30)
+	m.setupCustomFields[fCustomFlashBaseURL].SetValue("https://flash.example/v1")
+	m.setupCustomFields[fCustomProBaseURL].SetValue("https://pro.example/v1")
+	m.setupModelCache = map[string][]string{"https://pro.example/v1\x00": {"pro-model"}}
+	m.triggerSetupModelFetch(fCustomFlashModel, false)
+	result := setupModelsFetchedMsg{
+		gen: m.setupModelFetchGen, fieldIdx: fCustomFlashModel,
+		cacheKey: "https://flash.example/v1\x00", models: []string{"flash-model"},
+	}
+	m.triggerSetupModelFetch(fCustomProModel, false)
+	m.handleSetupModelsFetched(result)
+	if !m.setupModelPickerOpen || m.setupModelPickerField != fCustomProModel || m.setupModelFetching {
+		t.Fatal("a late Flash result replaced the cached Pro selection")
+	}
+	// Closing during a refresh also supersedes its pending result.
+	m.triggerSetupModelFetch(fCustomProModel, true)
+	refresh := setupModelsFetchedMsg{
+		gen: m.setupModelFetchGen, fieldIdx: fCustomProModel,
+		cacheKey: "https://pro.example/v1\x00", models: []string{"new-pro-model"},
+	}
+	m.closeSetupModelPicker()
+	m.handleSetupModelsFetched(refresh)
+	if m.setupModelPickerOpen || m.setupModelFetching {
+		t.Fatal("a completed refresh reopened the dismissed picker")
+	}
+}
+
+func TestCustomSetupAndChatWithoutAPIKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"hello"}}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	m := fillCustomFields(map[int]string{
+		fCustomName: "local", fCustomFlashBaseURL: srv.URL + "/v1", fCustomFlashModel: "local-model",
+	})
+	cfg, _, errMsg := m.buildCustomConfig()
+	if errMsg != "" {
+		t.Fatal(errMsg)
+	}
+	got, err := agent.CallOnce(context.Background(), cfg.Flash.APIKey, cfg.Flash.BaseURL, cfg.Flash.Model,
+		[]agent.ChatMessage{{Role: "user", Content: "hi"}}, 100)
+	if err != nil || got != "hello" {
+		t.Fatalf("chat = %q, error = %v", got, err)
+	}
+}
 
 func openCustomSetupForTest(w, h int) model {
 	m := initModel()

@@ -30,11 +30,12 @@ import (
 // gobMagic 是二进制 history 文件的魔数头(4 字节),用于版本校验。
 const gobMagic = "DXP1"
 
-// Entry 是 jsonl 里每行的结构。简洁版只 ts/role/content。
+// Entry 是按工作区存储的 JSONL 记录。
 type Entry struct {
-	Ts      time.Time `json:"ts"`
-	Role    string    `json:"role"`
-	Content string    `json:"content"`
+	Ts           time.Time `json:"ts"`
+	Role         string    `json:"role"`
+	Content      string    `json:"content"`
+	Conversation string    `json:"conversation,omitempty"`
 }
 
 // SearchHit Memory 工具的命中条目。
@@ -457,7 +458,7 @@ func (m *Manager) Append(role, content string) error {
 	}
 	defer f.Close()
 	enc := json.NewEncoder(f)
-	return enc.Encode(Entry{Ts: time.Now(), Role: role, Content: content})
+	return enc.Encode(Entry{Ts: time.Now(), Role: role, Content: content, Conversation: m.CurrentConversation()})
 }
 
 // LoadRecentTurns 从最新日期文件倒着读,凑足 n 个 user→assistant 对停。
@@ -470,6 +471,15 @@ func (m *Manager) Append(role, content string) error {
 // 一旦凑够 n 个 user 立即返回,避免把 180 天历史全读进内存。
 // 热路径(N=20 且当天就够)只读 1 个文件;稀疏使用时回退到读多个文件。
 func (m *Manager) LoadRecentTurns(n int) []Entry {
+	return m.loadRecentTurns(n, "")
+}
+
+// LoadConversationTurns 从 JSONL 恢复当前对话。无会话 ID 的旧记录归入默认对话。
+func (m *Manager) LoadConversationTurns(n int) []Entry {
+	return m.loadRecentTurns(n, m.CurrentConversation())
+}
+
+func (m *Manager) loadRecentTurns(n int, conversation string) []Entry {
 	if n <= 0 {
 		return nil
 	}
@@ -482,8 +492,16 @@ func (m *Manager) LoadRecentTurns(n int) []Entry {
 	for _, fp := range files {
 		entries := readJSONL(fp)
 		for i := len(entries) - 1; i >= 0; i-- {
-			collected = append(collected, entries[i])
-			if entries[i].Role == "user" {
+			entry := entries[i]
+			id := entry.Conversation
+			if id == "" {
+				id = defaultConvID
+			}
+			if conversation != "" && id != conversation {
+				continue
+			}
+			collected = append(collected, entry)
+			if entry.Role == "user" {
 				userCount++
 				if userCount >= n {
 					reverseEntries(collected)

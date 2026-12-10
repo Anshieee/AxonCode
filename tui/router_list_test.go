@@ -11,6 +11,13 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+func isolateRouterTestHome(t *testing.T) {
+	t.Helper()
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
+}
+
 // renderRouterList 跑一次 /router-list-<key>,把落进 chatLog 的原文取出来。
 func renderRouterList(t *testing.T, key string) string {
 	t.Helper()
@@ -31,6 +38,7 @@ func chatRaw(m model) string {
 // 两组分开查看:各自只列自己那组,不能把另一组混进来。
 // 混着列的话,用户看到的序号跟 /router-delete-<组> 的入参对不上,会删错。
 func TestRouterList_ShowsOnlyItsOwnGroup(t *testing.T) {
+	isolateRouterTestHome(t)
 	pro, flash := router.ActiveProPatterns(), router.ActiveFlashPatterns()
 
 	outPro := renderRouterList(t, "pro")
@@ -64,6 +72,7 @@ func TestRouterList_ShowsOnlyItsOwnGroup(t *testing.T) {
 
 // 每组各自从 1 编号。
 func TestRouterList_NumbersFromOne(t *testing.T) {
+	isolateRouterTestHome(t)
 	for _, tc := range []struct {
 		key string
 		ps  []string
@@ -87,6 +96,7 @@ func TestRouterList_NumbersFromOne(t *testing.T) {
 // 上一个段落,曾经因为标题和列表之间少一个空行,整组被 glamour 糊成一坨,
 // 而只查源文本的测试全绿。
 func TestRouterList_RendersOnePatternPerLine(t *testing.T) {
+	isolateRouterTestHome(t)
 	for _, key := range []string{"pro", "flash"} {
 		m := model{chatContent: newChatLog(1 << 20)}
 		m.handleRouterListCommand(key)
@@ -114,7 +124,7 @@ func TestRouterList_RendersOnePatternPerLine(t *testing.T) {
 // 删除回执要回显组名 + 序号 + 原句。
 // 两组序号都从 1 排,用户敲错组时只有把删掉的原文摆出来才看得出不对。
 func TestRouterDelete_ReceiptIdentifiesGroupAndItem(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	isolateRouterTestHome(t)
 	t.Cleanup(func() { router.SetUserPatterns(nil, nil) })
 
 	pro := router.ActiveProPatterns()
@@ -135,7 +145,7 @@ func TestRouterDelete_ReceiptIdentifiesGroupAndItem(t *testing.T) {
 
 // 敲错组时要指路,而不是回一句"不在表中"让人以为自己记错了内容。
 func TestRouterDelete_PointsToTheOtherGroup(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	isolateRouterTestHome(t)
 	t.Cleanup(func() { router.SetUserPatterns(nil, nil) })
 
 	flashItem := router.ActiveFlashPatterns()[0]
@@ -153,7 +163,7 @@ func TestRouterDelete_PointsToTheOtherGroup(t *testing.T) {
 
 // 同一句话不能同时进两组:两边相似度都是 1.0,判定会变成掷硬币。
 func TestRouterAdd_RejectsCrossGroupDuplicate(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	isolateRouterTestHome(t)
 	t.Cleanup(func() { router.SetUserPatterns(nil, nil) })
 
 	flashItem := router.ActiveFlashPatterns()[0]
@@ -177,6 +187,7 @@ func TestRouterAdd_RejectsCrossGroupDuplicate(t *testing.T) {
 //
 // 这里守的是"别再往回加"——受影响的是整屏布局,而不只是这一行的观感。
 func TestRouterOutput_NoEmoji(t *testing.T) {
+	isolateRouterTestHome(t)
 	// 已知会与终端打架的码点。不做通用 emoji 检测:那需要完整 Unicode 表,
 	// 而实际踩过坑的就是这一小撮,列清单反而更好维护、也更好解释。
 	risky := map[rune]string{

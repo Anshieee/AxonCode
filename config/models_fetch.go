@@ -98,7 +98,7 @@ func FetchModels(ctx context.Context, baseURL, apiKey string) ([]string, error) 
 			lastErr = err
 			continue
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, fetchModelsMaxBytes))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, fetchModelsMaxBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
@@ -121,6 +121,9 @@ func FetchModels(ctx context.Context, baseURL, apiKey string) ([]string, error) 
 				return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet)
 			}
 			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if len(body) > fetchModelsMaxBytes {
+			return nil, fmt.Errorf("model list response exceeds %d bytes", fetchModelsMaxBytes)
 		}
 
 		models, parseErr := parseModelListJSON(body)

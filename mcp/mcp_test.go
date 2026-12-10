@@ -43,7 +43,7 @@ func buildFakeServer(t *testing.T) string {
 	if err := os.WriteFile(src, []byte(fakeServerSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(dir, "fakeserver")
+	bin := filepath.Join(dir, "fakeserver.exe")
 	cmd := exec.Command("go", "build", "-o", bin, src)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("编译假 server 失败: %v\n%s", err, out)
@@ -79,7 +79,9 @@ func TestClientHandshakeAndCall(t *testing.T) {
 
 func TestConfigRoundTrip(t *testing.T) {
 	// 用临时 HOME 隔离 ~/.axoncode/mcp.json
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	if got, _ := LoadConfig(); len(got) != 0 {
 		t.Fatalf("初始应为空, got %+v", got)
 	}

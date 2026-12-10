@@ -292,9 +292,12 @@ func Install(src string) (string, error) {
 	switch {
 	case strings.HasPrefix(src, "https://github.com/"), strings.HasPrefix(src, "http://github.com/"):
 		return installFromGitHub(src, root)
-	case strings.HasPrefix(src, "/"),
+	case filepath.IsAbs(src),
+		strings.HasPrefix(src, "/"),
 		strings.HasPrefix(src, "./"),
 		strings.HasPrefix(src, "../"),
+		strings.HasPrefix(src, `.\`),
+		strings.HasPrefix(src, `..\`),
 		strings.HasPrefix(src, "~"):
 		return installFromLocal(src, root)
 	}

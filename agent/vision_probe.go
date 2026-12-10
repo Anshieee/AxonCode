@@ -77,7 +77,9 @@ func ProbeVision(ctx context.Context, entry ModelEntry) (bool, error) {
 		return false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+entry.APIKey)
+	if entry.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+entry.APIKey)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

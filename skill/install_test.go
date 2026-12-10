@@ -10,7 +10,9 @@ import (
 // 安全护栏:Delete 只许动 ~/.axoncode/skills/<name>/,name 必须通过 safeName 白名单,
 // 路径 Clean 后还要再次校验落在 root 下 —— 杜绝 `../../foo` 钻出去 rm。
 func TestDelete_SecurityGuards(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	root, _ := InstalledDir()
 
 	// 不存在的 skill:不报"非法路径",而是报"不属于 axoncode 管理"
@@ -59,7 +61,9 @@ func TestDelete_SecurityGuards(t *testing.T) {
 // Install 路径分诊:HTTPS GitHub URL / 本地路径要走对应分支,
 // 不识别的 source 直接报错,不去网络/磁盘乱试。
 func TestInstall_SourceDispatch(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 
 	// 空 source
 	if _, err := Install(""); err == nil || !strings.Contains(err.Error(), "不能为空") {
@@ -159,7 +163,9 @@ func TestParseGitHubInstallURL(t *testing.T) {
 
 // InstalledList 只看 ~/.axoncode/skills/ 下的,不掺 ~/.claude / ~/.agents 的(防误删别人工具的)。
 func TestInstalledList_OnlyAxonCodeOwned(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	root, _ := InstalledDir()
 
 	// 空目录返回空列表,不报错

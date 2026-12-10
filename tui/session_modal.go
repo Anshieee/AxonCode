@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"axoncode/agent"
+	"axoncode/session"
 	"axoncode/web"
 
 	"charm.land/lipgloss/v2"
@@ -91,6 +92,21 @@ func (m *model) startNewConversation() {
 	m.appendChat("System", T("session.new"))
 }
 
+// ensureNewConversation 将启动时的空白对话落盘，成功后才允许写入消息和会话状态。
+func (m *model) ensureNewConversation() error {
+	if !m.pendingNewConv || m.session == nil {
+		return nil
+	}
+	if _, err := m.session.NewConversation(); err != nil {
+		return err
+	}
+	m.pendingNewConv = false
+	m.session.SaveWorkingMode(string(m.workingMode))
+	m.session.SaveModelPin(m.modelPin)
+	m.broadcastSessions()
+	return nil
+}
+
 // loadCurrentConversation 把 session 当前对话(convDir 指向的)载入内存并重画对话区。
 // 复位 history/summary/plan,再按 history.gob 重建。镜像启动加载逻辑(含老 gob 的 system/摘要兼容)。
 func (m *model) loadCurrentConversation() {
@@ -117,8 +133,7 @@ func (m *model) loadCurrentConversation() {
 				PromptCacheMissTokens: u.PromptCacheMissTokens,
 			}
 		}
-		var gobHistory []agent.ChatMessage
-		if err := m.session.LoadGob("history.gob", &gobHistory); err == nil && len(gobHistory) > 0 {
+		if gobHistory, fromJSONL := readConversationHistory(m.session); len(gobHistory) > 0 {
 			if gobHistory[0].Role == "system" {
 				gobHistory = gobHistory[1:]
 			}
@@ -134,6 +149,9 @@ func (m *model) loadCurrentConversation() {
 			gobHistory, rep = agent.RepairHistory(gobHistory)
 			m.history = gobHistory
 			rebuildChatFromHistory(m.chatContent, gobHistory)
+			if fromJSONL {
+				m.appendChat("System", fmt.Sprintf(T("misc.history_suffix"), len(gobHistory)))
+			}
 			if rep.Any() { // 排在重建之后,否则提示会顶到整段历史上方
 				m.appendChat("System", fmt.Sprintf("检测到历史记录有损坏并已修复(补全 %d 条、丢弃 %d 条)",
 					rep.Filled, rep.Dropped))
@@ -146,6 +164,21 @@ func (m *model) loadCurrentConversation() {
 	// 终端 /new、/sessions 与 web 按钮都经此函数,故 web 镜像两边都能跟上。
 	m.broadcastSessionLoaded()
 	m.broadcastControlState()
+}
+
+func readConversationHistory(sess *session.Manager) ([]agent.ChatMessage, bool) {
+	var history []agent.ChatMessage
+	if err := sess.LoadGob("history.gob", &history); err == nil {
+		return history, false
+	}
+	turns := 20
+	if sess.LoadSummary() != "" {
+		turns = 10
+	}
+	for _, entry := range sess.LoadConversationTurns(turns) {
+		history = append(history, agent.ChatMessage{Role: entry.Role, Content: entry.Content})
+	}
+	return history, true
 }
 
 // maybeSetConvTitle 在对话还没标题时,用当前这条用户输入当标题(截断)。

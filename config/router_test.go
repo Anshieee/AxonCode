@@ -31,7 +31,9 @@ func TestLoadRouterPatterns_EmptyMeansDefault(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			testHome := t.TempDir()
+			t.Setenv("HOME", testHome)
+			t.Setenv("USERPROFILE", testHome)
 			if c.content != nil {
 				writeRouterYAML(t, *c.content)
 			}
@@ -47,7 +49,9 @@ func TestLoadRouterPatterns_EmptyMeansDefault(t *testing.T) {
 }
 
 func TestLoadRouterPatterns_ReadsList(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	writeRouterYAML(t, "patterns:\n  - 重构\n  - refactor\n  - \"  架构  \"\n")
 
 	cur, err := LoadRouterPatterns()
@@ -68,7 +72,9 @@ func TestLoadRouterPatterns_ReadsList(t *testing.T) {
 
 // 解析失败必须报错,不能静默回落默认 —— 用户改坏了 yaml 却以为生效了,最难查。
 func TestLoadRouterPatterns_BadYAMLErrors(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	writeRouterYAML(t, "patterns: [不闭合\n")
 	if _, err := LoadRouterPatterns(); err == nil {
 		t.Error("坏 yaml 应报错,而不是静默用默认表")
@@ -78,7 +84,9 @@ func TestLoadRouterPatterns_BadYAMLErrors(t *testing.T) {
 // 存空表 = 恢复默认,直接删文件。留一个空 patterns 会让用户困惑
 // "我明明有这个文件为什么还是默认行为"。
 func TestSaveRouterPatterns_EmptyRemovesFile(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	if err := SaveRouterPatterns(RouterPatterns{Pro: []string{"重构"}}, testBuiltin); err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -100,7 +108,9 @@ func TestSaveRouterPatterns_EmptyRemovesFile(t *testing.T) {
 }
 
 func TestSaveThenLoad_RoundTrip(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	want := []string{"重构", "refactor", "灰度发布"}
 	if err := SaveRouterPatterns(RouterPatterns{Pro: want}, testBuiltin); err != nil {
 		t.Fatalf("%v", err)
@@ -140,7 +150,9 @@ func ptr(s string) *string { return &s }
 
 // 没有文件就生成一份内置表 —— 用户得有个能直接编辑的起点。
 func TestEnsureRouterFile_CreatesWithBuiltin(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 
 	res, err := EnsureRouterFile(testBuiltin)
 	if err != nil {
@@ -171,7 +183,9 @@ func TestEnsureRouterFile_CreatesWithBuiltin(t *testing.T) {
 // 用户没改过 → 内置表升级时自动同步。
 // 没有这条,自动生成等于把每个用户永久冻结在初次运行的版本上。
 func TestEnsureRouterFile_RefreshesWhenUntouched(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	if _, err := EnsureRouterFile(testBuiltin); err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -202,7 +216,9 @@ func TestEnsureRouterFile_RefreshesWhenUntouched(t *testing.T) {
 
 // 用户改过 → 永不覆盖。这是自动生成能被接受的前提。
 func TestEnsureRouterFile_NeverOverwritesUserEdits(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	if _, err := EnsureRouterFile(testBuiltin); err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -225,7 +241,9 @@ func TestEnsureRouterFile_NeverOverwritesUserEdits(t *testing.T) {
 
 // YAML 被改坏时同样不能覆盖 —— 少打一个缩进就丢掉全部自定义,是最不能接受的行为。
 func TestEnsureRouterFile_KeepsBrokenYAML(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	writeRouterYAML(t, "patterns: [不闭合\n")
 
 	res, err := EnsureRouterFile(testBuiltin)
@@ -244,7 +262,9 @@ func TestEnsureRouterFile_KeepsBrokenYAML(t *testing.T) {
 // RouterPatternsCustomized 必须比内容,不能只看文件在不在 ——
 // 文件是启动时自动生成的,看存在性会把每个人都判成"已自定义"。
 func TestRouterPatternsCustomized(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	if _, err := EnsureRouterFile(testBuiltin); err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -287,7 +307,9 @@ func TestEnsureRouterFile_HashNormalizationIsSymmetric(t *testing.T) {
 		{"内置表某条带空白", RouterPatterns{Pro: []string{"正常一条", "  带空白的一条  "}, Flash: []string{"反例"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			testHome := t.TempDir()
+			t.Setenv("HOME", testHome)
+			t.Setenv("USERPROFILE", testHome)
 			if _, err := EnsureRouterFile(tc.v1); err != nil {
 				t.Fatal(err)
 			}

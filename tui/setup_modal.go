@@ -330,6 +330,9 @@ func (m *model) triggerSetupModelFetch(fieldIdx int, forceRefresh bool) tea.Cmd 
 		m.setupErr = T("setup.models.need_url")
 		return nil
 	}
+	m.setupModelFetchGen++
+	gen := m.setupModelFetchGen
+	m.setupModelFetching = false
 	cacheKey := baseURL + "\x00" + apiKey
 	if !forceRefresh && m.setupModelCache != nil {
 		if cached, ok := m.setupModelCache[cacheKey]; ok && len(cached) > 0 {
@@ -341,8 +344,6 @@ func (m *model) triggerSetupModelFetch(fieldIdx int, forceRefresh bool) tea.Cmd 
 	m.setupErr = ""
 	m.setupModelFetching = true
 	m.setupModelPickerHost = host
-	m.setupModelFetchGen++
-	gen := m.setupModelFetchGen
 	return func() tea.Msg {
 		models, err := config.FetchModels(context.Background(), baseURL, apiKey)
 		return setupModelsFetchedMsg{
@@ -362,6 +363,10 @@ func (m *model) handleSetupModelsFetched(msg setupModelsFetchedMsg) {
 		return
 	}
 	m.setupModelFetching = false
+	baseURL, apiKey, _ := m.resolveSetupModelEndpoint(msg.fieldIdx)
+	if msg.cacheKey != baseURL+"\x00"+apiKey {
+		return
+	}
 	if msg.err != nil {
 		if errors.Is(msg.err, config.ErrModelsAuthRequired) {
 			m.setupErr = T("setup.models.err_auth")
@@ -412,6 +417,8 @@ func (m *model) openSetupModelPicker(fieldIdx int, host string, models []string)
 // closeSetupModelPicker 关闭模型选择器并把焦点还原到原 model 输入框。
 func (m *model) closeSetupModelPicker() {
 	m.setupModelPickerOpen = false
+	m.setupModelFetching = false
+	m.setupModelFetchGen++
 	m.setupModelFilter.Blur()
 	m.setupModelFetchFocus = false
 	m.focusCustomField(m.setupModelPickerField)
@@ -927,7 +934,7 @@ func (m *model) buildCustomConfig() (*config.Config, string, string) {
 		MaxTokens:     atoiOr(v(fCustomFlashMaxTokens), config.CustomDefaultMaxTokens),
 		ContextWindow: config.ParseContextWindow(v(fCustomFlashCtxWindow), config.CustomDefaultContextWindow),
 	}
-	if flash.BaseURL == "" || flash.Model == "" || flash.APIKey == "" {
+	if flash.BaseURL == "" || flash.Model == "" {
 		return nil, "", T("setup.error.custom_flash")
 	}
 	pro := config.ModelEntry{

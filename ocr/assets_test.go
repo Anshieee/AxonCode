@@ -1,6 +1,8 @@
 package ocr
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -12,6 +14,44 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+func TestORTExtractionDoesNotPublishCorruptLibrary(t *testing.T) {
+	const body = "original runtime library bytes"
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	entry, err := writer.CreateHeader(&zip.FileHeader{Name: "lib/runtime.dll", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(entry, body); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := bytes.Replace(archive.Bytes(), []byte(body), []byte("X"+body[1:]), 1)
+	dir := t.TempDir()
+	source, dest := filepath.Join(dir, "ort.zip"), filepath.Join(dir, "runtime.dll")
+	if err := os.WriteFile(source, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractFromZip(source, "lib/runtime.dll", dest); err == nil {
+		t.Fatal("extraction should report the corrupt entry")
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("corrupt library reached its final path: %v", err)
+	}
+	if err := os.WriteFile(source, archive.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractFromZip(source, "lib/runtime.dll", dest); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil || string(got) != body {
+		t.Fatalf("extracted library = %q, error = %v", got, err)
+	}
+}
 
 func TestOCRAssetVerifiesDownloadsAndCache(t *testing.T) {
 	const valid = "trusted"

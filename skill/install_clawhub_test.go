@@ -63,7 +63,9 @@ func fakeClawhubServer(t *testing.T, zipByName map[string][]byte) (*httptest.Ser
 
 // 路径 1:SKILL.md 在 zip 根,直接安装成功。
 func TestInstallFromClawhub_RootSKILL(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	root, _ := InstalledDir()
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
@@ -92,7 +94,9 @@ func TestInstallFromClawhub_RootSKILL(t *testing.T) {
 
 // 路径 2:SKILL.md 在一层子目录,应自动剥层。
 func TestInstallFromClawhub_NestedSKILL(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	root, _ := InstalledDir()
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
@@ -120,7 +124,9 @@ func TestInstallFromClawhub_NestedSKILL(t *testing.T) {
 
 // 路径 3:zip 里完全没 SKILL.md,应报错且不留半残目录。
 func TestInstallFromClawhub_MissingSKILL(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	root, _ := InstalledDir()
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
@@ -149,7 +155,9 @@ func TestInstallFromClawhub_MissingSKILL(t *testing.T) {
 
 // 路径 4:zip slip —— 文件名带 ../,应被拦截。
 func TestInstallFromClawhub_ZipSlipRejected(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	root, _ := InstalledDir()
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
@@ -170,7 +178,9 @@ func TestInstallFromClawhub_ZipSlipRejected(t *testing.T) {
 
 // 路径 5:解压总大小超 10MB 上限。
 func TestInstallFromClawhub_TotalSizeCap(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	root, _ := InstalledDir()
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
@@ -197,7 +207,9 @@ func TestInstallFromClawhub_TotalSizeCap(t *testing.T) {
 
 // InstallFromSource:非法 remoteRef 直接被白名单拒,不到网络层。
 func TestInstallFromSource_RefValidation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 
 	for _, bad := range []string{"foo/bar", "../etc", "/abs", "name with space", ""} {
 		_, err := InstallFromSource(context.Background(), SourceIDClawhub, bad)
@@ -209,7 +221,9 @@ func TestInstallFromSource_RefValidation(t *testing.T) {
 
 // InstallFromSource:未知 source ID 应报错。
 func TestInstallFromSource_UnknownSource(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 
 	_, err := InstallFromSource(context.Background(), "not-exist", "alpha")
 	if err == nil || !strings.Contains(err.Error(), "未找到源") {
@@ -219,7 +233,9 @@ func TestInstallFromSource_UnknownSource(t *testing.T) {
 
 // slug 原样传给 server query。
 func TestInstallFromClawhub_SlugInQuery(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	root, _ := InstalledDir()
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)

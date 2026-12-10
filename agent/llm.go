@@ -1,10 +1,10 @@
 package agent
 
 import (
+	"axoncode/tools"
 	"bufio"
 	"bytes"
 	"context"
-	"axoncode/tools"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,7 +43,6 @@ const (
 	compactHeadroomPct   = 30      // headroom 基准:窗口的这个比例
 	compactHeadroomFloor = 30_000  // headroom 绝对下限:极小窗口也留够单轮暴涨缓冲
 	compactHeadroomCap   = 180_000 // headroom 绝对上限:大窗口不必按比例留那么多,省得过早压
-
 
 	// compactRetryCooldown:轮内压缩**瞬时失败**(超时/网络)后,隔这么多圈工具往返再重试。
 	// 只作用于瞬时失败(轮数不足走永久关,不冷却),故取 4 即可:够稀释反复发压缩请求 / 反复等
@@ -418,7 +417,9 @@ func CallOnce(ctx context.Context, apiKey, baseURL, modelID string, convo []Chat
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -465,7 +466,9 @@ func CallWithTools(ctx context.Context, apiKey, baseURL, modelID string, convo [
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -1461,7 +1464,9 @@ func streamAttempt(
 			return "", "", nil, "", nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
 
 		var doErr error
 		resp, doErr = streamHTTPClient.Do(req)

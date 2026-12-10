@@ -44,7 +44,7 @@ func buildSlowListServer(t *testing.T) string {
 	if err := os.WriteFile(src, []byte(slowListServerSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(dir, "slowserver")
+	bin := filepath.Join(dir, "slowserver.exe")
 	cmd := exec.Command("go", "build", "-o", bin, src)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("编译失败: %v\n%s", err, out)

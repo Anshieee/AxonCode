@@ -199,7 +199,7 @@ func downloadAndExtractORT(cacheDir string, onProgress ProgressFunc) error {
 	default:
 		return fmt.Errorf("不支持的归档格式: %s", ortArchiveFormat)
 	}
-	return os.Chmod(dest, 0755)
+	return nil
 }
 
 func extractFromTgz(archivePath, target, dest string) error {
@@ -224,13 +224,10 @@ func extractFromTgz(archivePath, target, dest string) error {
 		}
 		// 全路径匹配 或 文件名后缀匹配,后者用来兜底版本号略有出入的情形
 		if h.Name == target || strings.HasSuffix(h.Name, "/"+filepath.Base(target)) {
-			out, err := os.Create(dest)
-			if err != nil {
-				return err
+			if h.Typeflag != tar.TypeReg {
+				continue
 			}
-			_, err = io.Copy(out, tr)
-			out.Close()
-			return err
+			return publishExtractedLibrary(dest, tr)
 		}
 	}
 	return fmt.Errorf("归档中未找到: %s", target)
@@ -243,22 +240,39 @@ func extractFromZip(archivePath, target, dest string) error {
 	}
 	defer r.Close()
 	for _, zf := range r.File {
-		if zf.Name == target || strings.HasSuffix(zf.Name, "/"+filepath.Base(target)) {
+		if zf.Mode().IsRegular() && (zf.Name == target || strings.HasSuffix(zf.Name, "/"+filepath.Base(target))) {
 			src, err := zf.Open()
 			if err != nil {
 				return err
 			}
 			defer src.Close()
-			out, err := os.Create(dest)
-			if err != nil {
-				return err
-			}
-			_, err = io.Copy(out, src)
-			out.Close()
-			return err
+			return publishExtractedLibrary(dest, src)
 		}
 	}
 	return fmt.Errorf("归档中未找到: %s", target)
+}
+
+func publishExtractedLibrary(dest string, src io.Reader) error {
+	out, err := os.CreateTemp(filepath.Dir(dest), ".ort-extract-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	size, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if size == 0 {
+		return fmt.Errorf("ONNX Runtime 动态库为空")
+	}
+	if err := os.Chmod(out.Name(), 0755); err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), dest)
 }
 
 type progressReader struct {

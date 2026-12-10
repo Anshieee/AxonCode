@@ -269,6 +269,10 @@ var translations = map[string]map[Lang]string{
 		LangZH: "已开启全新对话。上一段对话已保存,/sessions 可找回。",
 		LangEN: "Started a new conversation. The previous one is saved — see /sessions.",
 	},
+	"session.new_failed": {
+		LangZH: "新建对话失败：%s",
+		LangEN: "Could not create conversation: %s",
+	},
 	"session.switched": {
 		LangZH: "↩ 已切换到对话:%s",
 		LangEN: "↩ Switched to conversation: %s",
@@ -572,17 +576,17 @@ var translations = map[string]map[Lang]string{
 			"Saves take effect immediately; Esc to cancel.\n" +
 			"To change base_url / model id only, edit ~/.axoncode/model.yaml directly and restart.",
 	},
-	"setup.provider_label":  {LangZH: "选择模型提供商 (↑/↓ 切换):", LangEN: "Choose model provider (↑/↓ to switch):"},
-	"setup.saved_section":   {LangZH: "── 已保存的自定义(选中即可修改)──", LangEN: "── Saved custom (select to edit) ──"},
-	"setup.editing_hint":    {LangZH: "(修改已保存的配置)", LangEN: "(editing saved config)"},
+	"setup.provider_label":   {LangZH: "选择模型提供商 (↑/↓ 切换):", LangEN: "Choose model provider (↑/↓ to switch):"},
+	"setup.saved_section":    {LangZH: "── 已保存的自定义(选中即可修改)──", LangEN: "── Saved custom (select to edit) ──"},
+	"setup.editing_hint":     {LangZH: "(修改已保存的配置)", LangEN: "(editing saved config)"},
 	"setup.input_label":      {LangZH: "API key:", LangEN: "API key:"},
 	"setup.ctx_window_label": {LangZH: "上下文窗口:", LangEN: "Context window:"},
-	"setup.provider.custom": {LangZH: "其它(自定义)", LangEN: "Other (custom)"},
-	"setup.cur_provider":    {LangZH: "提供商:", LangEN: "Provider:"},
-	"setup.save_path_hint":  {LangZH: "保存在 %s", LangEN: "saved to %s"},
+	"setup.provider.custom":  {LangZH: "其它(自定义)", LangEN: "Other (custom)"},
+	"setup.cur_provider":     {LangZH: "提供商:", LangEN: "Provider:"},
+	"setup.save_path_hint":   {LangZH: "保存在 %s", LangEN: "saved to %s"},
 	"setup.error.custom_flash": {
-		LangZH: "Flash 模型需填全 base_url / model / api_key",
-		LangEN: "Flash model needs base_url / model / api_key",
+		LangZH: "Flash 模型需要填写 base_url 和 model",
+		LangEN: "Flash model needs base_url and model",
 	},
 	"setup.error.custom_name": {
 		LangZH: "供应商名只能用小写字母 / 数字 / . _ -,以字母或数字开头,最长 32 位",

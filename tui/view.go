@@ -34,7 +34,6 @@ func (m model) wrapView(content string) tea.View {
 //	[statusBarY+statusH, m.height)   未占满时的底部留白（随对话增长自动收缩至 0）
 type frameMetrics struct {
 	chatW          int
-	vpH            int // 聊天视口最大可滚动高度（不含排队区），供 viewport.SetHeight 与 layout() 使用
 	maxBodyH       int // 扣掉排队区后聊天区最大允许高度
 	bodyH          int // 本帧聊天区实际占用行数（内容少时紧贴内容，满屏后等于 maxBodyH）
 	activityLine   string
@@ -148,7 +147,6 @@ func (m model) metrics() frameMetrics {
 
 	return frameMetrics{
 		chatW:          chatW,
-		vpH:            vpH,
 		maxBodyH:       maxBodyH,
 		bodyH:          bodyH,
 		activityLine:   activityLine,
@@ -172,7 +170,7 @@ func (m model) metrics() frameMetrics {
 // layout 返回 chat viewport 的可用宽度与基础高度（保留原有签名，供 resize / toggleStatusPanel / 鼠标命中调用）。
 func (m model) layout() (leftW, vpH int) {
 	mtr := m.metrics()
-	return mtr.chatW, mtr.vpH
+	return mtr.chatW, mtr.maxBodyH
 }
 
 func (m model) View() tea.View {
@@ -185,17 +183,11 @@ func (m model) View() tea.View {
 	// === 1. 聊天区（全宽 chatW × bodyH）+ 右侧轻量 1 列滚动条 ===
 	chatPadded := padLinesToWidth(m.chatViewport.View(), mtr.chatW)
 	chatLines := strings.Split(chatPadded, "\n")
-	// 内容不足一屏时 viewport.View() 会在末尾补齐空行至 vpH；先剥掉视口末尾补白，
-	// 让动态布局紧贴真实内容，满屏溢出（或排队区压缩）时再保留尾部最新输出。
-	if vis := m.chatViewport.TotalLineCount() - m.chatViewport.YOffset(); vis >= 0 && vis < len(chatLines) {
-		chatLines = chatLines[:vis]
-	}
 	for len(chatLines) < mtr.bodyH {
 		chatLines = append(chatLines, strings.Repeat(" ", mtr.chatW))
 	}
 	if len(chatLines) > mtr.bodyH {
-		// 仅当排队区压缩了满屏 bodyH 时才会溢出：保留尾部最新流式输出。
-		chatLines = chatLines[len(chatLines)-mtr.bodyH:]
+		chatLines = chatLines[:mtr.bodyH]
 	}
 	sbDivs := m.scrollbarDividers(mtr.bodyH)
 
@@ -279,10 +271,9 @@ func (m model) View() tea.View {
 	// 当输入框悬浮在上半屏（状态栏下方有 >= 4 行空闲留白）时，菜单向输入框下方展开，不遮挡顶部横幅与消息；
 	// 当输入框接近或停靠在底部时，菜单向输入框上细线正上方展开。
 	placePalette := func(maxVis int, renderFn func(maxRows int) string) {
-		belowStart := mtr.inputBotBarY + 1
+		belowStart := mtr.statusBarY + mtr.statusBarH
 		availBelow := m.height - belowStart
-		freeBelow := m.height - (mtr.statusBarY + mtr.statusBarH)
-		if freeBelow >= 4 && availBelow >= 3 {
+		if availBelow >= 4 {
 			maxRows := min(maxVis+1, availBelow)
 			palette := renderFn(maxRows)
 			mainUI = overlayAt(mainUI, palette, 0, belowStart)

@@ -89,13 +89,13 @@ func TestBuildCustomConfigName(t *testing.T) {
 		t.Fatalf("预设名应被拒且提示名字, got %q", errMsg)
 	}
 
-	// flash 缺 api_key 仍按原规则报错(名字合法不该放行不完整的 flash)。
+	// 名字合法也不能省略 Flash 模型 ID。
 	if _, _, errMsg = fillCustomFields(map[int]string{
 		fCustomName:         "openrouter",
 		fCustomFlashBaseURL: "https://openrouter.ai/api/v1",
-		fCustomFlashModel:   "ox-alpha",
+		fCustomFlashAPIKey:  "secret",
 	}).buildCustomConfig(); errMsg == "" {
-		t.Fatal("flash 缺 api_key 应报错")
+		t.Fatal("flash 缺 model 应报错")
 	}
 }
 

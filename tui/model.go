@@ -142,15 +142,15 @@ type model struct {
 	//   - setupProviderIdx= 当前选中项在 setupProviders 中的下标,↑/↓ 切换
 	//   - setupStep       = 0 选供应商 / 1 填配置(两步流程)
 	//   - setupCustomFields= 自定义表单的字段输入框(name + flash/pro 各 5);setupFieldIdx 为焦点
-	showSetup          bool
-	setupRequired      bool
-	setupInput         textinput.Model
-	setupErr           string
-	setupProviders     []string
-	setupSavedStart    int
-	setupDeleteConfirm string
-	setupProviderIdx   int
-	setupStep          int
+	showSetup             bool
+	setupRequired         bool
+	setupInput            textinput.Model
+	setupErr              string
+	setupProviders        []string
+	setupSavedStart       int
+	setupDeleteConfirm    string
+	setupProviderIdx      int
+	setupStep             int
 	setupCustomFields     []textinput.Model
 	setupFieldIdx         int
 	setupPresetFieldIdx   int                 // 预设供应商第二步焦点：0=API key, 1=context_window 档位选择
@@ -776,10 +776,10 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 	// 待用户首次发送消息时再懒新建会话目录，旧会话完整保留在 /sessions 中随时可切回。
 	m.restoreModelPin("")
 	if sess != nil {
-		var gobHistory []agent.ChatMessage
-		if err := sess.LoadGob("history.gob", &gobHistory); err == nil && len(gobHistory) > 0 {
+		history, _ := readConversationHistory(sess)
+		if len(history) > 0 || sess.LoadSummary() != "" {
 			if sess.ConvTitle() == "" {
-				if t := firstUserText(gobHistory); t != "" {
+				if t := firstUserText(history); t != "" {
 					sess.SetConvTitle(truncTitle(t, 40))
 				}
 			}
@@ -1124,13 +1124,14 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 
 	// 懒创建新会话：启动时为了保留旧对话且避免开/关产生空目录，暂未落盘新目录；
 	// 在用户真正发出首条消息时才新建会话并同步当前工作模式与模型锁定。
-	if m.pendingNewConv && m.session != nil {
-		if _, err := m.session.NewConversation(); err == nil {
-			m.session.SaveWorkingMode(string(m.workingMode))
-			m.session.SaveModelPin(m.modelPin)
-			m.broadcastSessions()
+	if err := m.ensureNewConversation(); err != nil {
+		if m.input.Value() == "" {
+			m.input.SetValue(m.pendingInputOriginal)
+			m.input.CursorEnd()
+			m.syncInputHeight()
 		}
-		m.pendingNewConv = false
+		m.appendChat("System", fmt.Sprintf(T("session.new_failed"), err))
+		return m, nil
 	}
 
 	// 距上次请求 > 1h → 缓存大概率已凉,套用会话中预存的影子 checkpoint,缩小这轮的冷 prefill。
@@ -1349,7 +1350,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			wasCurrent := m.session.CurrentConversation() == msg.id
 			if err := m.session.DeleteConversation(msg.id); err != nil {
 				m.broadcast(web.Event{Kind: "notice", Text: T("session.delete.cant_default")})
-			} else if wasCurrent {
+			} else if wasCurrent && !m.pendingNewConv {
 				m.loadCurrentConversation() // 内部广播 session_loaded + 控制态(含会话列表)
 			} else {
 				m.broadcastSessions()
@@ -3762,7 +3763,7 @@ func (m *model) undoLastTurn() {
 	}
 	undone := m.history[last].Content
 	m.history = m.history[:last]
-	if m.session != nil {
+	if m.session != nil && !m.pendingNewConv {
 		_ = m.session.SaveGob("history.gob", m.history)
 	}
 	// 显示重建:清空后按截断后的 history 重放,再叠一行撤销提示。
@@ -3822,7 +3823,14 @@ func (m *model) handleSessionRenameCommand(input string) tea.Cmd {
 		return nil
 	}
 	if m.session != nil {
-		_ = m.session.RenameConversation(m.session.CurrentConversation(), rest)
+		if err := m.ensureNewConversation(); err != nil {
+			m.appendChat("System", fmt.Sprintf(T("session.new_failed"), err))
+			return nil
+		}
+		if err := m.session.RenameConversation(m.session.CurrentConversation(), rest); err != nil {
+			m.appendChat("System", err.Error())
+			return nil
+		}
 		m.broadcastSessions()
 		m.appendChat("System", fmt.Sprintf(T("session.renamed"), rest))
 	}
@@ -3856,7 +3864,7 @@ func (m *model) submitSessionDelete() {
 		m.appendChat("System", T("session.delete.cant_default"))
 		return
 	}
-	if wasCurrent {
+	if wasCurrent && !m.pendingNewConv {
 		m.loadCurrentConversation() // DeleteConversation 已切回默认,重载并广播
 	} else {
 		m.broadcastSessions()
@@ -4241,7 +4249,7 @@ func compactDoneNote(auto bool, turns int) string {
 // 区别只在于不看 token 阈值——用户敲了就压。压不动(历史太小)由 RunCompression 返回 err,
 // 经 manual 标记在结果处理处反馈给用户。
 func (m *model) startManualCompaction() tea.Cmd {
-	if m.session == nil || m.models.Pro.Model == "" {
+	if m.session == nil || m.pendingNewConv || m.models.Pro.Model == "" {
 		m.appendChat("System", "无可用会话或 Pro 模型,无法压缩")
 		return nil
 	}

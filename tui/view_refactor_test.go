@@ -251,6 +251,46 @@ func TestStreamingAndQueuedLayout(t *testing.T) {
 	}
 }
 
+func TestQueuedInputKeepsFirstChatLineReachable(t *testing.T) {
+	m := buildRichSampleModel(100, 24)
+	m.chatContent.Reset()
+	m.chatContent.Open(kindSystem, "first chat line")
+	for i := 0; i < 40; i++ {
+		m.chatContent.Open(kindSystem, "later chat line")
+	}
+	m.queuedInput = []string{"queued request"}
+	m.refreshViewport()
+	m.chatViewport.GotoTop()
+	if !strings.Contains(ansi.Strip(m.View().Content), "first chat line") {
+		t.Fatal("the first chat line was clipped even at the top of the viewport")
+	}
+	if got, want := m.chatViewport.Height(), m.metrics().bodyH; got != want {
+		t.Fatalf("viewport height = %d, visible chat height = %d", got, want)
+	}
+}
+
+func TestFloatingPalettePreservesStatusBar(t *testing.T) {
+	m := buildBannerSampleModel(100, 40)
+	m.hideStatusPanel = false
+	m.refreshViewport()
+	metrics := m.metrics()
+	if metrics.statusBarH == 0 || m.height-metrics.statusBarY-metrics.statusBarH < 4 {
+		t.Fatal("test requires a visible status bar above a downward-opening palette")
+	}
+	before := strings.Split(ansi.Strip(m.View().Content), "\n")
+	m.input.SetValue("/")
+	m.syncInputHeight()
+	after := strings.Split(ansi.Strip(m.View().Content), "\n")
+	for y := metrics.statusBarY; y < metrics.statusBarY+metrics.statusBarH; y++ {
+		if before[y] != after[y] {
+			t.Fatalf("palette overwrote status at row %d: %q, want %q", y, after[y], before[y])
+		}
+	}
+	if row := metrics.statusBarY + metrics.statusBarH; before[row] == after[row] {
+		t.Fatal("expected the palette to open below the status bar")
+	}
+}
+
 // TestLightThemeFullFrame 验证亮色主题切换后整帧可正常渲染、不崩溃、宽度严格对齐。
 func TestLightThemeFullFrame(t *testing.T) {
 	savedDark, savedApplied := darkBackground, themeApplied
@@ -276,4 +316,3 @@ func TestLightThemeFullFrame(t *testing.T) {
 		t.Error("expected '▸ plan' mode badge in status bar")
 	}
 }
-

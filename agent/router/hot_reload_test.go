@@ -13,7 +13,9 @@ import (
 // 用编辑器改完 router.yaml 不该被要求重启 axoncode。
 // 每次判定前按需重载(stat 不变就跳过),所以下一条消息就生效。
 func TestHotReload_PicksUpFileEdits(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	resetReloadState()
 	t.Cleanup(func() { SetUserPatterns(nil, nil); resetReloadState() })
 
@@ -48,7 +50,9 @@ func TestHotReload_PicksUpFileEdits(t *testing.T) {
 // YAML 改坏的那一刻,应沿用上一次读到的好配置,而不是悄悄换回内置默认 ——
 // 换回去的话用户会看到路由行为莫名全变,却联想不到是自己少打了一个缩进。
 func TestHotReload_BrokenYAMLKeepsLastGood(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	resetReloadState()
 	t.Cleanup(func() { SetUserPatterns(nil, nil); resetReloadState() })
 
@@ -73,7 +77,9 @@ func TestHotReload_BrokenYAMLKeepsLastGood(t *testing.T) {
 
 // 两组独立:只动 pro 组时,flash 组必须原样不动。
 func TestHotReload_GroupsAreIndependent(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	testHome := t.TempDir()
+	t.Setenv("HOME", testHome)
+	t.Setenv("USERPROFILE", testHome)
 	resetReloadState()
 	t.Cleanup(func() { SetUserPatterns(nil, nil); resetReloadState() })
 

@@ -6,8 +6,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestFetchModelsRejectsOversizedResponseWithValidPrefix(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const prefix = `["model"]`
+		_, _ = w.Write([]byte(prefix + strings.Repeat(" ", fetchModelsMaxBytes-len(prefix)) + "x"))
+	}))
+	defer srv.Close()
+	if models, err := FetchModels(context.Background(), srv.URL+"/v1", ""); err == nil {
+		t.Fatalf("accepted truncated response: %v", models)
+	}
+}
 
 func TestModelListEndpointCandidates(t *testing.T) {
 	cases := []struct {

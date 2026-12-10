@@ -189,8 +189,8 @@ func (m *Manager) ListConversations() []ConvInfo {
 	cur := m.CurrentConversation()
 	var out []ConvInfo
 
-	// 默认对话:rootDir 下有 history.gob 才纳入
-	if fileExists(filepath.Join(m.rootDir, historyGob)) {
+	// 兼容仅有 JSONL 的默认对话。
+	if fileExists(filepath.Join(m.rootDir, historyGob)) || len(m.loadRecentTurns(1, defaultConvID)) > 0 {
 		out = append(out, m.convInfoFor(defaultConvID, m.rootDir, cur))
 	}
 	// 非默认对话
