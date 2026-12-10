@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -82,6 +83,14 @@ func backgroundHandoffResult(id, reason string) ToolResult {
 //  2. 超 15s 仍在跑 + 不是 sleep 类 → 自动接管到后台,返回句柄(进程不杀,继续跑)
 //  3. sleep 等"用户明确要等"的命令 → 不自动 bg,跑到 timeout 才算超时
 func RunCommand(args map[string]any) ToolResult {
+	return RunCommandContext(context.Background(), args)
+}
+
+// RunCommandContext stops a foreground command when its enclosing turn is canceled.
+func RunCommandContext(ctx context.Context, args map[string]any) ToolResult {
+	if err := ctx.Err(); err != nil {
+		return ToolResult{Output: err.Error()}
+	}
 	command, _ := args["command"].(string)
 	if strings.TrimSpace(command) == "" {
 		return ToolResult{Output: "错误: command 参数为空", Success: false}
@@ -101,7 +110,7 @@ func RunCommand(args map[string]any) ToolResult {
 	if timeout <= 0 {
 		timeout = 60
 	}
-	return runForegroundWithAutoHandoff(command, cwd, timeout)
+	return runForegroundWithAutoHandoff(ctx, command, cwd, timeout)
 }
 
 // runForegroundWithAutoHandoff 前台启动命令,三路 select 等结果:
@@ -111,7 +120,7 @@ func RunCommand(args map[string]any) ToolResult {
 //	(C) 超 timeout(硬上限)→ 杀进程,返回超时错误(老行为)
 //
 // 关键设计:auto-bg 路径**不杀进程**,只换管理模式;模型拿到 id 继续推进。
-func runForegroundWithAutoHandoff(command, cwd string, timeoutSec int) ToolResult {
+func runForegroundWithAutoHandoff(ctx context.Context, command, cwd string, timeoutSec int) ToolResult {
 	cmd, err := sandboxCmd(command, cwd) // native=本地 shell;docker=容器内 exec
 	if err != nil {
 		return ToolResult{Output: "🛡️ 沙箱启动失败: " + err.Error(), Success: false}
@@ -148,6 +157,9 @@ func runForegroundWithAutoHandoff(command, cwd string, timeoutSec int) ToolResul
 		select {
 		case <-readerDone:
 			return formatForegroundResult(buf.drain(), werr)
+		case <-ctx.Done():
+			_ = killProc(cmd)
+			return ToolResult{Output: buf.drain() + "\n" + ctx.Err().Error()}
 		case <-time.After(readerDrainGrace):
 			id := adoptBackground(cmd, buf, startedAt, nil, readerDone)
 			return backgroundHandoffResult(id, "命令已返回,但仍有子进程在后台占用输出")
@@ -156,6 +168,11 @@ func runForegroundWithAutoHandoff(command, cwd string, timeoutSec int) ToolResul
 
 	for {
 		select {
+		case <-ctx.Done():
+			_ = killProc(cmd)
+			<-waitErrCh
+			return ToolResult{Output: buf.drain() + "\n" + ctx.Err().Error()}
+
 		case werr := <-waitErrCh:
 			// 进程已退出 → 收尾或(有后台子进程时)转后台。这正是 issue #20 的形态。
 			return finishOrAdopt(werr)

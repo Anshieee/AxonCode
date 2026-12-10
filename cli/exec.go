@@ -1,4 +1,4 @@
-package tui
+package cli
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"axoncode/agent"
+	"axoncode/runner"
 	"axoncode/skill"
 	"axoncode/tools"
 )
@@ -36,17 +37,11 @@ func RunExec(cfg agent.ModelConfig, prompt string) error {
 	// 单次 Write 的 content 上限同样按窗口注入(见 agent.WriteContentLimitFor),
 	// 否则 exec 下会一直吃 tools 的保守兜底值,与 TUI 行为不一致。
 	tools.SetWriteContentLimit(agent.WriteContentLimitFor(cfg))
-	skillCatalog := buildSkillCatalog(loader)
+	skillCatalog := skill.Catalog(loader)
 
 	// Ctrl+C → 取消 ctx;StartStream 在轮次间 / HTTP 层检测到取消会平滑收尾并 close channel。
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	go func() {
-		<-sigCh
-		cancel()
-	}()
 
 	history := []agent.ChatMessage{{Role: "user", Content: prompt}}
 
@@ -55,11 +50,18 @@ func RunExec(cfg agent.ModelConfig, prompt string) error {
 
 	// 固定 auto 模式;forceRole 传 "auto" → 走本地语义路由(零 token 决定起手模型)。
 	// summary 空(一次性,无压缩)。
-	_, ch := agent.StartStream(ctx, cfg, history, agent.AgentMode_Auto, wd, skillCatalog, "", "auto", agent.WorkingModeDefault)
+	turns := runner.New(runner.Options{})
+	turn, err := turns.StartChat(ctx, runner.Request{
+		Models: cfg, History: history, Mode: agent.AgentMode_Auto, Workspace: wd,
+		SkillCatalog: skillCatalog, WorkingMode: agent.WorkingModeDefault,
+	})
+	if err != nil {
+		return err
+	}
 
 	var streamErr error
-	for msg := range ch {
-		switch m := msg.(type) {
+	for ev := range turn.Events() {
+		switch m := ev.Message.(type) {
 		case agent.TokenMsg:
 			fmt.Print(string(m)) // 只输出模型正式回复 → stdout;工具调用 / 思考一律不打印
 		case agent.StreamErrMsg:

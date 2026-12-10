@@ -2,6 +2,7 @@ package main
 
 import (
 	"axoncode/agent"
+	"axoncode/cli"
 	"axoncode/codegraph"
 	"axoncode/config"
 	"axoncode/tools"
@@ -127,7 +128,7 @@ func runExecAndExit(args []string) {
 		os.Exit(1)
 	}
 
-	if err := tui.RunExec(ac, prompt); err != nil {
+	if err := cli.RunExec(ac, prompt); err != nil {
 		fmt.Fprintln(os.Stderr, "\nexec 失败:", err)
 		os.Exit(1)
 	}

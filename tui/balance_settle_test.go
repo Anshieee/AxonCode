@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"strings"
 	"testing"
 
 	"axoncode/agent"
@@ -17,7 +16,6 @@ func balanceTestModel() model {
 	m.input = textarea.New()
 	m.chatContent = newChatLog(1 << 20)
 	m.chatViewport = viewport.New()
-	m.currentReply = &strings.Builder{}
 	m.models = agent.ModelConfig{
 		Flash: agent.ModelEntry{BaseURL: "https://example.invalid/v1", APIKey: "k", Model: "m"},
 	}

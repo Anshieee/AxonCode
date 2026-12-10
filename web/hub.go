@@ -37,8 +37,9 @@ type ModelsInfo struct {
 
 // ReviewInfo 待人工确认的工具调用(review 模式)。nil = 当前没有待确认。
 type ReviewInfo struct {
-	Name string `json:"name"`
-	Args string `json:"args"`
+	Name      string `json:"name"`
+	Args      string `json:"args"`
+	RequestID uint64 `json:"requestId"`
 }
 
 // SessionInfo 是会话列表里的一项(对齐 TUI 的 /sessions),供前端点击切换。
@@ -61,7 +62,8 @@ type Snapshot struct {
 	Lang          string              `json:"lang"` // "zh" | "en",跟 TUI 同步
 	ReviewPending *ReviewInfo         `json:"reviewPending"`
 	AskQuestions  []agent.AskQuestion `json:"askQuestions"` // 非空 = 有待答选择题
-	Queued        []string            `json:"queued"`       // 流式/压缩中排队待发送的消息原文,展示在输入框上方
+	AskRequestID  uint64              `json:"askRequestId,omitempty"`
+	Queued        []string            `json:"queued"` // 流式/压缩中排队待发送的消息原文,展示在输入框上方
 
 	// ShowThinking 是 /thinking 偏好,与 TUI 的 meta.ShowThinking 同步。打开时模型思考
 	// (reasoning_content)会作为 role=="thinking" 的消息内联进 Messages(排在其后的回复之前)。
@@ -331,13 +333,11 @@ func (h *Hub) apply(ev Event) Event {
 	case "usage":
 		h.snap.Usage = ev.Usage
 
-	case "done":
+	case "done", "error":
 		h.snap.Streaming = false
-		h.openAssistant = -1
-		h.openThinking = -1
-
-	case "error":
-		h.snap.Streaming = false
+		h.snap.ReviewPending = nil
+		h.snap.AskQuestions = nil
+		h.snap.AskRequestID = 0
 		h.openAssistant = -1
 		h.openThinking = -1
 
@@ -347,18 +347,21 @@ func (h *Hub) apply(ev Event) Event {
 
 	case "ask_request":
 		h.snap.AskQuestions = ev.Questions
+		h.snap.AskRequestID = ev.RequestID
 	case "ask_resolved":
 		h.snap.AskQuestions = nil
+		h.snap.AskRequestID = 0
 	case "interrupted":
 		// 用户中断:停掉 streaming,清掉任何待答的 review/ask 弹层与排队。
 		h.snap.Streaming = false
 		h.snap.ReviewPending = nil
 		h.snap.AskQuestions = nil
+		h.snap.AskRequestID = 0
 		h.snap.Queued = nil
 		h.openAssistant = -1
 		h.openThinking = -1
 	case "review_request":
-		h.snap.ReviewPending = &ReviewInfo{Name: ev.Name, Args: ev.Args}
+		h.snap.ReviewPending = &ReviewInfo{Name: ev.Name, Args: ev.Args, RequestID: ev.RequestID}
 
 	case "review_resolved":
 		h.snap.ReviewPending = nil
@@ -420,6 +423,8 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.ToolCalls = []ToolCallView{}
 		h.snap.Usage = nil
 		h.snap.ReviewPending = nil
+		h.snap.AskQuestions = nil
+		h.snap.AskRequestID = 0
 		h.snap.Streaming = false
 		h.snap.Queued = nil
 		h.openAssistant = -1

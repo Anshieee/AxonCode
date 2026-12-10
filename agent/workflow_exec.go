@@ -1,25 +1,23 @@
 package agent
 
 import (
-	"context"
 	"axoncode/workflow"
+	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	tea "charm.land/bubbletea/v2"
 )
 
-// StartWorkflow 跑一个 workflow 脚本,返回 (cmd, ch);消费方式与 StartStream 完全一致
-// (TUI 用 ListenToStream 逐条取),因此命令入口几乎零特判。
+// StartWorkflow runs a script and returns the same ordered event stream as StartStream.
 //
 // 映射关系:
 //   - 脚本里的 agent(prompt, opts) → 一次 runSubAgent(子 agent 隐藏中间过程,只回 summary);
 //   - phase()/log() 与每个 agent 的起止 → 以 TokenMsg 流式打到助手回复里;
 //   - 脚本 main(args) 的返回值 → 作为本回合助手最终输出;
-//   - StreamDoneMsg 收尾(TUI 据此落盘 + 解锁输入)。
+//   - StreamDoneMsg 标记成功结束。
 //
 // schema 通过「把 schema 注册成 structured_output 工具,结果取自工具调用」强制实现(见 runSubAgent);
 // parallel() 是真并发(见 workflow 引擎 __agentBatch)。
@@ -32,8 +30,9 @@ func StartWorkflow(
 	skillCatalog string,
 	script *workflow.Script,
 	args any,
-) (tea.Cmd, <-chan tea.Msg) {
-	ch := make(chan tea.Msg, 128)
+) <-chan Event {
+	ch := make(chan Event, 128)
+	history = slices.Clone(history)
 
 	go func() {
 		defer close(ch)
@@ -47,7 +46,7 @@ func StartWorkflow(
 			mu.Unlock()
 			ch <- TokenMsg(s)
 		}
-		emitMsg := func(m tea.Msg) { ch <- m }
+		emitMsg := func(m Event) { ch <- m }
 
 		result, err := runWorkflowWithProgress(ctx, models, mode, workspace, skillCatalog, script, args, emitText, emitMsg)
 		if err != nil {
@@ -61,13 +60,12 @@ func StartWorkflow(
 		emitText(fmt.Sprintf("\n\n**✓ workflow %s 完成**\n", script.Name))
 
 		// 把整段输出作为助手回复并入 history,后续对话轮能引用 workflow 结果。
-		newHistory := append(append([]ChatMessage(nil), history...),
-			ChatMessage{Role: "assistant", Content: transcript.String()})
+		newHistory := append(history, ChatMessage{Role: "assistant", Content: transcript.String()})
 		ch <- HistoryUpdateMsg{History: newHistory}
 		ch <- StreamDoneMsg{}
 	}()
 
-	return ListenToStream(ch), ch
+	return ch
 }
 
 // runWorkflowEmitting 跑一个 workflow,返回 main 的最终结果。命令路径和 Workflow 工具路径共用。
@@ -88,7 +86,7 @@ func StartWorkflow(
 // 方法自带锁:emitMsg 经 channel 发送本身安全,但 plan/计数会被并发 worker(parallel)与 JS 线程触碰。
 type wfProgress struct {
 	mu          sync.Mutex
-	emitMsg     func(tea.Msg)
+	emitMsg     func(Event)
 	plan        []PlanItem     // per-agent(详细视图 / 小工作流 / 最终快照)
 	idIndex     map[string]int // id → plan 下标;finish 时 O(1) 定位(plan 只 append 不重排,下标稳定)
 	idSeq       int
@@ -101,7 +99,7 @@ type wfProgress struct {
 	seedKey     map[string]string  // "phase\x00label" → 预置占位项 id;实际 agent 跑起来时据此命中并点亮
 }
 
-func newWfProgress(emitMsg func(tea.Msg)) *wfProgress {
+func newWfProgress(emitMsg func(Event)) *wfProgress {
 	return &wfProgress{emitMsg: emitMsg, idIndex: map[string]int{}, phaseByName: map[string]*wfPhaseAgg{}, seedKey: map[string]string{}}
 }
 
@@ -266,7 +264,7 @@ func runWorkflowWithProgress(
 	script *workflow.Script,
 	args any,
 	emitText func(string),
-	emitMsg func(tea.Msg),
+	emitMsg func(Event),
 ) (string, error) {
 	prog := newWfProgress(emitMsg)
 	prog.seedSkeleton(script.Phases, script.Steps) // 运行前就把全部阶段 + 其下步骤显示成清单,逐步点亮

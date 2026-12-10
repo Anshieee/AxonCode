@@ -6,13 +6,60 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"axoncode/agent"
+	"axoncode/runner"
 )
+
+func TestDashboardProjectsRuntimeRequestsAndRejectsStaleDecisions(t *testing.T) {
+	h := NewHub("flash", "pro", "/workspace", "en")
+	h.ObserveTurn(runner.Event{
+		Message: agent.ToolCallStartMsg{Name: "Write", Args: "{}"}, RequestID: 9,
+	})
+	if review := h.SnapshotCopy().ReviewPending; review == nil || review.RequestID != 9 {
+		t.Fatalf("review snapshot = %#v", review)
+	}
+	srv := NewServer(h)
+	srv.OnReview = func(id uint64, approve bool) bool {
+		if id != 9 || !approve {
+			return false
+		}
+		h.ObserveTurn(runner.Event{Message: agent.ToolCallStartMsg{}, RequestID: id, Resolved: true})
+		return true
+	}
+	for _, tc := range []struct {
+		body string
+		code int
+	}{
+		{`{"requestId":8,"approve":true}`, http.StatusConflict},
+		{`{"requestId":9,"approve":true}`, http.StatusNoContent},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/review?t="+srv.token, strings.NewReader(tc.body))
+		w := httptest.NewRecorder()
+		srv.handleReview(w, req)
+		if w.Code != tc.code {
+			t.Fatalf("POST %s = %d, want %d", tc.body, w.Code, tc.code)
+		}
+	}
+	if review := h.SnapshotCopy().ReviewPending; review != nil {
+		t.Fatalf("resolved review remained visible: %#v", review)
+	}
+	h.ObserveTurn(runner.Event{
+		Message: agent.AskUserMsg{Questions: []agent.AskQuestion{{Question: "continue?"}}}, RequestID: 10,
+	})
+	if snap := h.SnapshotCopy(); snap.AskRequestID != 10 || len(snap.AskQuestions) != 1 {
+		t.Fatalf("question snapshot = %#v", snap)
+	}
+	h.ObserveTurn(runner.Event{Message: agent.StreamErrMsg{Err: context.Canceled}})
+	if snap := h.SnapshotCopy(); snap.AskRequestID != 0 || len(snap.AskQuestions) != 0 || snap.Streaming {
+		t.Fatalf("cancellation left a pending question: %#v", snap)
+	}
+}
 
 // TestHubApply 验证 hub reducer:user→token 开 assistant 气泡,tool_call/result 配对,plan/usage 更新。
 func TestHubApply(t *testing.T) {
@@ -135,8 +182,8 @@ func TestServerAuthAndCallbacks(t *testing.T) {
 	gotAsk := make(chan string, 1)
 	gotInterrupt := make(chan struct{}, 1)
 	srv.OnInput = func(s string) { gotInput <- s }
-	srv.OnReview = func(b bool) { gotReview <- b }
-	srv.OnAskAnswer = func(s string) { gotAsk <- s }
+	srv.OnReview = func(id uint64, b bool) bool { gotReview <- b; return id == 1 }
+	srv.OnAskAnswer = func(id uint64, s string) bool { gotAsk <- s; return id == 2 }
 	srv.OnInterrupt = func() { gotInterrupt <- struct{}{} }
 
 	rawURL, err := srv.Listen("127.0.0.1", 0)
@@ -187,7 +234,7 @@ func TestServerAuthAndCallbacks(t *testing.T) {
 	}
 
 	// POST /api/review → 回调拿到 approve
-	postJSON(t, base+"/api/review?t="+token, map[string]any{"approve": true})
+	postJSON(t, base+"/api/review?t="+token, map[string]any{"approve": true, "requestId": 1})
 	select {
 	case got := <-gotReview:
 		if !got {
@@ -199,7 +246,7 @@ func TestServerAuthAndCallbacks(t *testing.T) {
 
 	// POST /api/ask-answer → 回调拿到答案 JSON
 	answer := `{"answers":[{"question":"用哪个库?","selected":["mysql"]}]}`
-	postJSON(t, base+"/api/ask-answer?t="+token, map[string]any{"answer": answer})
+	postJSON(t, base+"/api/ask-answer?t="+token, map[string]any{"answer": answer, "requestId": 2})
 	select {
 	case got := <-gotAsk:
 		if got != answer {

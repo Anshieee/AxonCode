@@ -6,8 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 func wfTool(args string) ToolCall {
@@ -16,7 +14,7 @@ func wfTool(args string) ToolCall {
 
 func TestHandleWorkflowTool_CreateThenList(t *testing.T) {
 	ws := t.TempDir()
-	ch := make(chan tea.Msg, 16)
+	ch := make(chan Event, 16)
 
 	script := `export const meta = { name: \"demo-flow\", description: \"a demo\" };\nexport default async function main(){ return \"ok\"; }`
 	create := handleWorkflowTool(context.Background(),
@@ -41,7 +39,7 @@ func TestHandleWorkflowTool_CreateThenList(t *testing.T) {
 
 func TestHandleWorkflowTool_CreateValidation(t *testing.T) {
 	ws := t.TempDir()
-	ch := make(chan tea.Msg, 4)
+	ch := make(chan Event, 4)
 	// 缺 script
 	r := handleWorkflowTool(context.Background(),
 		wfTool(`{"action":"create","saveAs":"x"}`),
@@ -60,7 +58,7 @@ func TestHandleWorkflowTool_CreateValidation(t *testing.T) {
 
 func TestHandleWorkflowTool_UnknownAction(t *testing.T) {
 	r := handleWorkflowTool(context.Background(), wfTool(`{"action":"frobnicate"}`),
-		ModelConfig{}, AgentMode_Auto, t.TempDir(), "", make(chan tea.Msg, 1))
+		ModelConfig{}, AgentMode_Auto, t.TempDir(), "", make(chan Event, 1))
 	if r.Success {
 		t.Fatal("expected failure for unknown action")
 	}

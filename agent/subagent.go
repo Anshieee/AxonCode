@@ -1,13 +1,11 @@
 package agent
 
 import (
-	"context"
 	"axoncode/tools"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 // streamOnceFn 是对 streamOnce 的可替换引用(seam),让测试能注入假模型响应,
@@ -158,7 +156,7 @@ func runSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 	}
 
 	// 静默 channel:streamOnce 的 TokenMsg 不进 UI,内部 drain 掉
-	silent := make(chan tea.Msg, 64)
+	silent := make(chan Event, 64)
 	drained := make(chan struct{})
 	go func() {
 		for range silent {
@@ -294,7 +292,7 @@ func runSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 				// 视为成功(进展),避免无进展断路器误伤纯状态上报。
 				result = tools.ToolResult{Output: "已记录", Success: true}
 			default:
-				result = executeTool(tc, in.Mode, &lastFile)
+				result = executeTool(ctx, tc, in.Mode, &lastFile)
 			}
 			if result.Success {
 				roundProgress = true

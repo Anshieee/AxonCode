@@ -6,9 +6,6 @@ import (
 	"strings"
 )
 
-// AskUser:LLM 主动发起选择题,TUI 弹窗让用户勾选,选完把结果(JSON)写回 ResponseCh。
-// 复用 review 模式的"暂停 agent 循环 + channel 回传 + reviewResultMsg 恢复监听"骨架。
-
 // AskOption 一个候选项。Value 省略时由 parseAskUserArgs 回填为 Label。
 type AskOption struct {
 	Label string `json:"label"`
@@ -22,8 +19,8 @@ type AskQuestion struct {
 	Options  []AskOption `json:"options"`
 }
 
-// AskUserMsg:发给 TUI 的"请弹选择框"事件。用户提交后把结果 JSON 写回 ResponseCh,
-// 取消则写入空串。agent 循环在 <-ResponseCh 处阻塞,直到拿到结果再继续工具循环。
+// AskUserMsg requests a selection. The stream consumer sends the JSON answer
+// on ResponseCh, or an empty string to dismiss the question.
 type AskUserMsg struct {
 	Questions  []AskQuestion
 	ResponseCh chan string

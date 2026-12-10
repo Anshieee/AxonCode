@@ -24,7 +24,6 @@ func initModel() model {
 	m.input.Focus()
 	m.chatContent = newChatLog(1 << 20)
 	m.chatViewport = viewport.New()
-	m.currentReply = &strings.Builder{}
 	return m
 }
 

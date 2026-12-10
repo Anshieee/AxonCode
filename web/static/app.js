@@ -209,6 +209,7 @@ createApp({
       workspace: '',
       reviewPending: null,
       askPending: null, // ask_request 的 questions 数组,null = 无
+      askRequestId: 0,
       askSel: [],       // [题][选项] 勾选态
       askCustom: [],    // [题] 「其他」的自由文本(issue #242)。非空即视为选中,不另设勾选位
       queued: [],       // 流式/压缩中排队待发送的消息原文(FIFO),展示在输入框上方(issue #161)
@@ -484,10 +485,12 @@ createApp({
       }).catch(() => {});
     },
     async review(approve) {
+      const requestId = this.reviewPending?.requestId;
+      if (!requestId) return;
       await fetch('/api/review', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ approve }),
+        body: JSON.stringify({ requestId, approve }),
       }).catch(() => {});
     },
     toggleAsk(qi, oi, multiple) {
@@ -523,6 +526,8 @@ createApp({
       if (lines.length) this.messages.push({ role: 'ask-record', content: lines.join('\n\n') });
     },
     async submitAsk() {
+      const requestId = this.askRequestId;
+      if (!requestId) return;
       // 组装成与终端一致的格式:{"answers":[{question, selected:[value...]}]}
       const questions = this.askPending || [];
       const answers = questions.map((q, qi) => {
@@ -542,10 +547,12 @@ createApp({
       await fetch('/api/ask-answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ answer }),
+        body: JSON.stringify({ requestId, answer }),
       }).catch(() => {});
     },
     async cancelAsk() {
+      const requestId = this.askRequestId;
+      if (!requestId) return;
       this.pushAskRecord(this.askPending, true); // 取消也留痕:先于清空 askSel
       this.askPending = null;
       this.askSel = [];
@@ -553,7 +560,7 @@ createApp({
       await fetch('/api/ask-answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ answer: '' }),
+        body: JSON.stringify({ requestId, answer: '' }),
       }).catch(() => {});
     },
     async interrupt() {
@@ -697,6 +704,7 @@ createApp({
       this.workspace = s.workspace || '';
       this.reviewPending = s.reviewPending || null;
       this.askPending = (s.askQuestions && s.askQuestions.length) ? s.askQuestions : null;
+      this.askRequestId = s.askRequestId || 0;
       this.askSel = (this.askPending || []).map(q => (q.options || []).map(() => false));
       this.askCustom = (this.askPending || []).map(() => '');
       if (s.lang) this.lang = s.lang;
@@ -819,18 +827,20 @@ createApp({
           this.status = ev.kind === 'error' ? 'error' : 'idle';
           break;
         case 'review_request':
-          this.reviewPending = { name: ev.name, args: ev.args || '' };
+          this.reviewPending = { name: ev.name, args: ev.args || '', requestId: ev.requestId };
           break;
         case 'review_resolved':
           this.reviewPending = null;
           break;
         case 'ask_request':
           this.askPending = ev.questions || null;
+          this.askRequestId = ev.requestId;
           this.askSel = (ev.questions || []).map(q => (q.options || []).map(() => false));
           this.askCustom = (ev.questions || []).map(() => '');
           break;
         case 'ask_resolved':
           this.askPending = null;
+          this.askRequestId = 0;
           this.askSel = [];
           this.askCustom = [];
           break;
@@ -844,6 +854,7 @@ createApp({
           this.openThinkingIdx = -1;
           this.reviewPending = null;
           this.askPending = null;
+          this.askRequestId = 0;
           this.askSel = [];
           this.queued = [];
           if (this.turnStart) this.turnElapsed = Date.now() - this.turnStart;

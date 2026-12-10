@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -54,6 +55,15 @@ type Manager struct {
 	// /new 出来的新对话 = rootDir/conversations/{id}。jsonl 与 meta.json 始终在 rootDir(workspace 级)。
 	convDir string
 }
+
+// PinConversation captures the current storage target before handing it to a worker.
+func (m *Manager) PinConversation() *Manager {
+	pinned := *m
+	return &pinned
+}
+
+var stateMu sync.Mutex
+var shadowMu sync.Mutex
 
 // metaFile 是 ~/.axoncode/sessions/{sid}/meta.json 的结构。
 type metaFile struct {
@@ -240,18 +250,21 @@ func (m *Manager) SaveSummary(text string) error {
 // SaveShadow 保存影子热压结果:checkpoint 文本进裸文件,切点进 state.json。
 // 影子是"预先算好、推迟到 >1h 冷重启才应用的压缩",不影响实时会话。
 func (m *Manager) SaveShadow(checkpoint string, cut int) {
+	shadowMu.Lock()
+	defer shadowMu.Unlock()
 	m.writeRaw(shadowFile, checkpoint)
 	m.setShadowCut(cut)
 }
 
 // ClearShadow 清掉影子(实时压缩落地后调用 —— 实时状态已是更新的 checkpoint+tail,影子作废)。
 func (m *Manager) ClearShadow() {
-	m.writeRaw(shadowFile, "")
-	m.setShadowCut(0)
+	m.SaveShadow("", 0)
 }
 
 // LoadShadow 读影子热压结果;无影子返回 ("", 0)。
 func (m *Manager) LoadShadow() (checkpoint string, cut int) {
+	shadowMu.Lock()
+	defer shadowMu.Unlock()
 	checkpoint = m.readRaw(shadowFile)
 	if data, err := os.ReadFile(filepath.Join(m.convDir, "state.json")); err == nil {
 		var s stateFile
@@ -262,14 +275,16 @@ func (m *Manager) LoadShadow() (checkpoint string, cut int) {
 	return checkpoint, cut
 }
 
-// setShadowCut 读改写 state.json 的 ShadowCut(只在主 goroutine 的 Update 里调,无并发)。
+// setShadowCut 读改写 state.json 的 ShadowCut。
 func (m *Manager) setShadowCut(cut int) {
 	m.updateState(func(s *stateFile) { s.ShadowCut = cut })
 }
 
 // updateState 对 state.json 做读-改-写:读当前内容 → fn 改自己那个字段 → 写回。这些小而高频的
-// 字段共用一个文件;只在主 goroutine(Update)里调,无并发。失败静默,不影响主流程。
+// 字段共用一个文件。运行层和界面可同时更新不同字段。
 func (m *Manager) updateState(fn func(*stateFile)) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
 	path := filepath.Join(m.convDir, "state.json")
 	var s stateFile
 	if data, err := os.ReadFile(path); err == nil {
@@ -277,7 +292,7 @@ func (m *Manager) updateState(fn func(*stateFile)) {
 	}
 	fn(&s)
 	data, _ := json.MarshalIndent(&s, "", "  ")
-	_ = os.WriteFile(path, data, 0o644)
+	m.writeRaw("state.json", string(data))
 }
 
 // SavePrefixSnapshot 记录"上次实际发送"的前缀快照:签名进 state.json,system 文本和 tool specs

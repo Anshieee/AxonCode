@@ -1,19 +1,30 @@
 package tui
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"axoncode/agent"
 
 	tea "charm.land/bubbletea/v2"
 )
 
 // 复现并修复:"粘贴长文本→发送→打断→上翻(占位符正确)→下翻(不应展开截断全文)"。
-// 根因:pendingUserText 存的是「展开后的全文」,打断回填输入框时把 190 行全文塞回
+// 根因:发送到模型的是「展开后的全文」,打断回填输入框时把 190 行全文塞回
 // 4000 上限的输入框被截断;随后上翻记下这个全文作 draft,下翻恢复 draft → 全文显示在输入区。
-// 修复:回填用占位符形态 pendingInputOriginal,jsonl 仍落全文(pendingUserText)。
+// 修复:回填用占位符形态 pendingInputOriginal,运行层仍接收全文。
 func TestPasteInterruptRefillKeepsPlaceholder(t *testing.T) {
 	m := initModel()
-	m.streamCh = make(chan tea.Msg) // 打断路径需要非空 streamCh
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	m.models.Flash = agent.ModelEntry{Model: "test", BaseURL: srv.URL}
 
 	// 1) 粘贴 190 行长文本 → 占位符
 	raw := crlfText(190)
@@ -25,17 +36,20 @@ func TestPasteInterruptRefillKeepsPlaceholder(t *testing.T) {
 	}
 	t.Logf("[paste] input=%q", ph)
 
-	// 2) 回车发送(此时 streaming=true,pendingUserText=全文,pendingInputOriginal=占位符)
+	// 2) 回车发送(此时 streaming=true,pendingInputOriginal=占位符)
 	em, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
 	m = em.(model)
-	t.Logf("[enter] streaming=%v pendingInputOriginal=%q pendingUserText.len=%d",
-		m.streaming, m.pendingInputOriginal, len(m.pendingUserText))
+	defer m.turn.Cancel()
 
 	// 3) 连续两次 Esc(窗口内)→ 打断,回填输入框
 	mm2, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEsc}))
 	m = mm2.(model)
 	mm3, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEsc}))
 	m = mm3.(model)
+	turn := m.turn
+	for event := range turn.Events() {
+		m = mustModel(m.Update(turnEventMsg{turn: turn, event: event}))
+	}
 	t.Logf("[interrupt] input=%q streaming=%v", m.input.Value(), m.streaming)
 
 	got := m.input.Value()
@@ -67,16 +81,18 @@ func TestPasteInterruptRefillKeepsPlaceholder(t *testing.T) {
 	}
 }
 
-// 确认 jsonl 落盘路径仍拿「展开后的全文」(pendingUserText),不被占位符污染。
-func TestPastePendingUserTextIsFull(t *testing.T) {
+// 确认模型历史仍拿「展开后的全文」,不被占位符污染。
+func TestPasteSubmittedHistoryContainsFullText(t *testing.T) {
 	m := initModel()
 	raw := crlfText(190)
 	mm, _ := m.Update(tea.PasteMsg{Content: raw})
 	m = mm.(model)
 	em, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
 	m = em.(model)
-	if !strings.Contains(m.pendingUserText, "行内容0") || strings.Contains(m.pendingUserText, "[Pasted text #") {
-		t.Errorf("❌ pendingUserText 应已展开为全文,实际 head=%q", firstN(m.pendingUserText, 40))
+	defer m.turn.Cancel()
+	content := m.history[len(m.history)-1].Content
+	if !strings.Contains(content, "行内容0") || strings.Contains(content, "[Pasted text #") {
+		t.Errorf("❌ 发送内容应已展开为全文,实际 head=%q", firstN(content, 40))
 	}
 	if m.pendingInputOriginal == "" || strings.Contains(m.pendingInputOriginal, "行内容0") {
 		t.Errorf("❌ pendingInputOriginal 应保持占位符形态,实际 %q", m.pendingInputOriginal)

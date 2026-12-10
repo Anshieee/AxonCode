@@ -1,12 +1,14 @@
 package tui
 
 import (
+	"os"
+
 	"axoncode/agent"
 	"axoncode/mcp"
+	"axoncode/runner"
 	"axoncode/session"
 	"axoncode/tools"
 	"axoncode/web"
-	"os"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -47,14 +49,31 @@ func Run(models agent.ModelConfig, needsSetup bool, version string) error {
 
 	// v2 把 alt-screen / mouse mode 从 Program option 移到了 View 结构体字段。
 	// 见 tui/view.go 的 wrapView(): 每帧返回的 tea.View 里设 AltScreen=true + MouseMode。
-	p := tea.NewProgram(initialModel(models, needsSetup, version, hub, srv, webURL))
+	opts := runner.Options{Interactive: true}
+	if hub != nil {
+		opts.Observe = hub.ObserveTurn
+	}
+	turns := runner.New(opts)
+	m := initialModel(models, needsSetup, version, hub, srv, webURL)
+	m.runner = turns
+	p := tea.NewProgram(m)
 
 	if srv != nil {
-		// 浏览器输入 / review 确认 → program.Send 注入,走和终端完全相同的 Update 逻辑。
+		// 文本输入仍复用交互命令与草稿队列。执行中的控制直接交给运行层。
 		srv.OnInput = func(text string) { p.Send(webInputMsg{text: text}) }
-		srv.OnReview = func(approve bool) { p.Send(webReviewMsg{approve: approve}) }
-		srv.OnAskAnswer = func(answer string) { p.Send(webAskAnswerMsg{answer: answer}) }
-		srv.OnInterrupt = func() { p.Send(webInterruptMsg{}) }
+		srv.OnReview = func(id uint64, approve bool) bool {
+			turn := turns.Active()
+			return turn != nil && turn.Review(id, approve)
+		}
+		srv.OnAskAnswer = func(id uint64, answer string) bool {
+			turn := turns.Active()
+			return turn != nil && turn.Answer(id, answer)
+		}
+		srv.OnInterrupt = func() {
+			if turn := turns.Active(); turn != nil {
+				turn.Cancel()
+			}
+		}
 		srv.OnCompact = func() { p.Send(webCompactMsg{}) }
 		srv.OnMcpAdd = func(cfg mcp.ServerConfig) { p.Send(webMcpAddMsg{cfg: cfg}) }
 		srv.OnMcpDelete = func(name string) { p.Send(webMcpDeleteMsg{name: name}) }
@@ -80,5 +99,10 @@ func Run(models agent.ModelConfig, needsSetup bool, version string) error {
 	defer tools.StopSandboxContainer()
 
 	_, err := p.Run()
+	if turn := turns.Active(); turn != nil {
+		turn.Cancel()
+		for range turn.Events() {
+		}
+	}
 	return err
 }

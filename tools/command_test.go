@@ -1,12 +1,30 @@
 package tools
 
 import (
+	"context"
 	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestRunCommandContextCancelsForegroundProcess(t *testing.T) {
+	command := "sleep 30"
+	if runtime.GOOS == "windows" {
+		command = `powershell -NoProfile -Command "Start-Sleep -Seconds 30"`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	result := RunCommandContext(ctx, map[string]any{"command": command, "timeout": 10})
+	if result.Success || !strings.Contains(result.Output, context.DeadlineExceeded.Error()) {
+		t.Fatalf("foreground command = %+v", result)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("foreground cancellation took %s", elapsed)
+	}
+}
 
 // 测试用预算:把 autoBackgroundBudget 调到 100ms,这样"长命令"用 sleep 0.5/python sleep 即可触发,
 // 不用真等 15s。每个 case 自己 setup/teardown,避免影响其他测试。

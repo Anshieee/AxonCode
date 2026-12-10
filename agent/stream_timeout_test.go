@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 // sseServer 起一个假的 /chat/completions 流式端点,handler 决定怎么吐。
@@ -38,7 +36,7 @@ func hang(_ http.ResponseWriter, _ func(), done <-chan struct{}) {
 	<-done
 }
 
-func drain(ch chan tea.Msg) {
+func drain(ch chan Event) {
 	go func() {
 		for range ch {
 		}
@@ -53,7 +51,7 @@ func withIdleTimeout(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { streamIdleTimeout = old })
 }
 
-func callStream(ctx context.Context, baseURL string, ch chan tea.Msg) error {
+func callStream(ctx context.Context, baseURL string, ch chan Event) error {
 	_, _, _, _, _, err := streamOnce(
 		ctx, "k", baseURL, "m",
 		[]ChatMessage{{Role: "user", Content: "hi"}},
@@ -74,7 +72,7 @@ func TestStreamIdleTimeoutFires(t *testing.T) {
 		<-done // 头已发,之后一个字节都不给
 	})
 
-	ch := make(chan tea.Msg, 64)
+	ch := make(chan Event, 64)
 	var notices int32
 	go func() {
 		for msg := range ch {
@@ -123,7 +121,7 @@ func TestStreamIdleRetryRecovers(t *testing.T) {
 		flush()
 	})
 
-	ch := make(chan tea.Msg, 64)
+	ch := make(chan Event, 64)
 	drain(ch)
 
 	content, _, _, _, _, err := streamOnce(
@@ -156,7 +154,7 @@ func TestStreamIdleNoRetryAfterOutput(t *testing.T) {
 		<-done // 吐了一半就卡死
 	})
 
-	ch := make(chan tea.Msg, 64)
+	ch := make(chan Event, 64)
 	drain(ch)
 
 	content, _, _, _, _, err := streamOnce(
@@ -195,7 +193,7 @@ func TestStreamKeepAliveCommentsResetIdle(t *testing.T) {
 		flush()
 	})
 
-	ch := make(chan tea.Msg, 64)
+	ch := make(chan Event, 64)
 	drain(ch)
 
 	err := callStream(context.Background(), url, ch)
@@ -224,7 +222,7 @@ func TestStreamSlowButAliveNotKilled(t *testing.T) {
 		flush()
 	})
 
-	ch := make(chan tea.Msg, 64)
+	ch := make(chan Event, 64)
 	drain(ch)
 
 	content, _, _, _, _, err := streamOnce(
@@ -248,7 +246,7 @@ func TestStreamUserCancelNotReportedAsIdle(t *testing.T) {
 
 	url := sseServer(t, hang)
 
-	ch := make(chan tea.Msg, 64)
+	ch := make(chan Event, 64)
 	drain(ch)
 
 	ctx, cancel := context.WithCancel(context.Background())

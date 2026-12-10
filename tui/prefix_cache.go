@@ -62,15 +62,6 @@ func (m *model) prefixSignature() string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// onPrefixSnapshot 持久化本轮"实际发送"的前缀(供压缩复刻热缓存)+ 当前稳定签名(供重启检测)。
-func (m *model) onPrefixSnapshot(msg agent.PrefixSnapshotMsg) {
-	if m.session == nil {
-		return
-	}
-	sig := m.prefixSignature()
-	m.session.SavePrefixSnapshot(sig, msg.Model, msg.SystemPrompt, msg.ToolSpecsJSON)
-}
-
 // compactCtxWin 返回压缩基准窗口 —— 所有"上下文占了多少"的判断都必须用它,包括:
 // 压缩触发线、影子压缩档位、以及右栏那个百分比的分母。
 //

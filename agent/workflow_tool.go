@@ -1,16 +1,14 @@
 package agent
 
 import (
-	"context"
 	"axoncode/tools"
 	"axoncode/workflow"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 // workflowToolArgs 是 Workflow 工具的参数(对齐 tools.go 里声明的 schema)。
@@ -47,7 +45,7 @@ func handleWorkflowTool(
 	models ModelConfig,
 	mode AgentMode,
 	workspace, skillCatalog string,
-	ch chan<- tea.Msg,
+	ch chan<- Event,
 ) tools.ToolResult {
 	var in workflowToolArgs
 	if err := json.Unmarshal([]byte(tc.Function.Arguments), &in); err != nil {
@@ -94,7 +92,7 @@ func handleWorkflowTool(
 			return tools.ToolResult{Output: "加载失败: " + err.Error(), Success: false}
 		}
 		emitText := func(s string) { ch <- TokenMsg(s) } // channel 发送本身并发安全
-		emitMsg := func(m tea.Msg) { ch <- m }
+		emitMsg := func(m Event) { ch <- m }
 		args := parseWorkflowToolArgs(in.Args)
 		result, rerr := runWorkflowWithProgress(ctx, models, mode, workspace, skillCatalog, script, args, emitText, emitMsg)
 		if rerr != nil {

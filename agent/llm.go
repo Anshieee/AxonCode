@@ -11,12 +11,11 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 type AgentMode string
@@ -79,7 +78,7 @@ type ModelConfig struct {
 	Pro   ModelEntry
 }
 
-// === 给 TUI 的事件 ===
+// === Execution events ===
 
 type TokenMsg string                  // 助手正式回复(content)的文本增量,会展示到 chat
 type ReasoningTokenMsg string         // 模型思考过程(reasoning_content)增量,TUI 用它驱动 spinner,不展示文字
@@ -512,9 +511,6 @@ func UnmarshalToolSpecs(s string) []tools.OpenAIToolSpec {
 
 // === 入口 ===
 
-// StartStream 启动一个对话回合。入口由 RouteEntry 决定起手模型(flash/pro),
-// 本轮锁定该模型不再切换。复杂任务由模型主动调 CreatePlan 拆分,plan 节点的 model 字段
-// 由 sub-agent 按需路由,实现细粒度的模型选择。
 // coreSystemPrompt 是主 agent 与子 agent **共用**的稳定头部:身份 + 行为规则 + workspace + skill 目录。
 // 主/子在同一 workspace、同一 skill 目录下逐字节一致 —— 这是缓存前缀共享的基础。
 // 主 agent 在其后接「会话摘要」,子 agent 在其后接「节点目标」等专属尾部(见各自构造处)。
@@ -592,6 +588,8 @@ func BuildSystemPrompt(workspace, skillCatalog, summary string) string {
 	return base
 }
 
+// StartStream starts a chat turn. Consumers must drain events until the channel closes,
+// including after cancellation, and resolve any review or AskUser requests they receive.
 func StartStream(
 	ctx context.Context,
 	models ModelConfig,
@@ -602,18 +600,18 @@ func StartStream(
 	summary string, // 会话压缩摘要,垫在 system prompt 末尾;空串表示尚未压缩
 	forceRole string, // 用户锁定的模型角色("flash"/"pro");空串或 "auto" 表示走语义路由
 	workingMode WorkingMode, // 工作模式:每轮把对应 skill 引导追加到最后一条 user 消息(renderWorkingMode)
-) (tea.Cmd, <-chan tea.Msg) {
-	ch := make(chan tea.Msg, 128)
+) <-chan Event {
+	ch := make(chan Event, 128)
+	convo := slices.Clone(history)
 
 	go func() {
 		defer close(ch)
 
-		convo := append([]ChatMessage(nil), history...)
 		// 从 history 里找最后一条 user 消息,作为派给子 agent 的"任务背景"
 		latestUserTask := ""
-		for i := len(history) - 1; i >= 0; i-- {
-			if history[i].Role == "user" {
-				latestUserTask = history[i].Content
+		for i := len(convo) - 1; i >= 0; i-- {
+			if convo[i].Role == "user" {
+				latestUserTask = convo[i].Content
 				break
 			}
 		}
@@ -721,7 +719,7 @@ func StartStream(
 						// 回收后 prompt 估算 = system+messages(curEst 已含,减去净回收量)+ tools schema。
 						estAfter := curEst - freed + toolSpecsTokens
 						ch <- ContextReclaimedMsg{Count: n, Tokens: freed, EstPromptTokens: estAfter}
-						ch <- HistoryUpdateMsg{History: convo}
+						ch <- HistoryUpdateMsg{History: slices.Clone(convo)}
 					}
 				}
 			}
@@ -734,7 +732,7 @@ func StartStream(
 				len(convo) > 0 && convo[0].Role == "system" {
 				hist := convo[1:]
 				ch <- CompactingMsg{} // 先亮状态行:下面这行最长会卡 10 分钟,期间不吐任何 token
-				sum, cutIdx, turns, cerr := RunCompression(convo[0].Content, MarshalToolSpecs(toolSpecs), hist, currentEntry, ctxWin)
+				sum, cutIdx, turns, cerr := runCompression(ctx, convo[0].Content, MarshalToolSpecs(toolSpecs), hist, currentEntry, ctxWin)
 				if cerr != nil {
 					// 按失败类型分流:轮数不足是本轮结构性不可恢复(轮数恒定,重试注定再失败)→ 永久关,
 					// 不刷屏;瞬时失败(超时/网络)→ 冷却 compactRetryCooldown 圈后重试(见状态变量注释)。
@@ -759,7 +757,7 @@ func StartStream(
 						inLoopCompactOff = true
 					}
 					// 摘要 + 截断历史 + 新量级一条送达,原子生效(见 CompactedMsg 注释)。
-					ch <- CompactedMsg{Summary: summary, Turns: turns, History: convo, EstPromptTokens: estAfter}
+					ch <- CompactedMsg{Summary: summary, Turns: turns, History: slices.Clone(convo), EstPromptTokens: estAfter}
 				}
 			}
 			// 按本轮模型支不支持视觉,即时把带图消息渲染成 base64 或 路径+OCR(见 renderConvoImages)。
@@ -860,7 +858,7 @@ func StartStream(
 					convo = append(convo, ChatMessage{Role: "user", Content: nudge})
 					continue
 				}
-				ch <- HistoryUpdateMsg{History: convo}
+				ch <- HistoryUpdateMsg{History: slices.Clone(convo)}
 				ch <- StreamDoneMsg{}
 				return
 			}
@@ -883,6 +881,9 @@ func StartStream(
 			// 在 tc 循环收尾处统一追加成带图 user 消息,让模型下一轮直接看图(见 case "OCR",issue #194)。
 			var pendingImageInjects []string
 			for _, tc := range toolCalls {
+				if ctx.Err() != nil {
+					return
+				}
 				// review 模式:对 Write/Update/Bash 发起审核。
 				// Workflow(run) 无论何种模式都强制确认:它会执行模型生成的脚本(进而派子 agent)。
 				var reviewCh chan bool
@@ -893,6 +894,9 @@ func StartStream(
 				if reviewCh != nil {
 					select {
 					case approved := <-reviewCh:
+						if ctx.Err() != nil {
+							return
+						}
 						if !approved {
 							ch <- ToolCallResultMsg{Name: tc.Function.Name, Output: "操作已被用户拒绝 (review 模式)", Success: false}
 							convo = append(convo, ChatMessage{
@@ -920,6 +924,9 @@ func StartStream(
 						ch <- AskUserMsg{Questions: questions, ResponseCh: respCh}
 						select {
 						case answer := <-respCh:
+							if ctx.Err() != nil {
+								return
+							}
 							if answer == "" {
 								result = tools.ToolResult{Output: "用户取消了选择(或希望改用文字回答)。请改用普通对话继续询问,不要重复弹窗。", Success: false}
 							} else {
@@ -1089,7 +1096,7 @@ func StartStream(
 						}
 						pendingImageInjects = append(pendingImageInjects, img)
 					} else {
-						result = executeTool(tc, mode, &lastFile)
+						result = executeTool(ctx, tc, mode, &lastFile)
 					}
 				case "Explore":
 					// 派只读探索子 agent:在独立上下文里搜索本地代码库或外部仓库/网页,只回结论。
@@ -1111,7 +1118,7 @@ func StartStream(
 						}
 					}
 				default:
-					result = executeTool(tc, mode, &lastFile)
+					result = executeTool(ctx, tc, mode, &lastFile)
 				}
 
 				if result.Success {
@@ -1141,7 +1148,7 @@ func StartStream(
 					ImagePaths: []string{p},
 				})
 			}
-			ch <- HistoryUpdateMsg{History: convo}
+			ch <- HistoryUpdateMsg{History: slices.Clone(convo)}
 
 			// 无进展断路器:本轮工具全失败则累加,任一成功则归零;连续卡死到上限就暂停。
 			if roundProgress {
@@ -1156,7 +1163,7 @@ func StartStream(
 		}
 	}()
 
-	return ListenToStream(ch), ch
+	return ch
 }
 
 // streamOnce 发起一次 chat/completions 请求,返回 (content, reasoning_content, tool_calls, usage, error)。
@@ -1398,7 +1405,7 @@ func streamOnce(
 	toolSpecs []tools.OpenAIToolSpec,
 	reasoningEffort string,
 	thinking string,
-	ch chan<- tea.Msg,
+	ch chan<- Event,
 ) (string, string, []ToolCall, string, *UsageInfo, error) {
 	for attempt := 0; ; attempt++ {
 		content, reasoning, toolCalls, finishReason, usage, err := streamAttempt(
@@ -1425,7 +1432,7 @@ func streamAttempt(
 	toolSpecs []tools.OpenAIToolSpec,
 	reasoningEffort string,
 	thinking string,
-	ch chan<- tea.Msg,
+	ch chan<- Event,
 ) (string, string, []ToolCall, string, *UsageInfo, error) {
 
 	body, err := json.Marshal(chatRequest{
@@ -1620,11 +1627,6 @@ func streamAttempt(
 	return contentBuilder.String(), reasoningBuilder.String(), toolCalls, finishReason, lastUsage, nil
 }
 
-// ListenToStream 把单条事件转给 bubbletea。
-func ListenToStream(ch <-chan tea.Msg) tea.Cmd {
-	return func() tea.Msg { return <-ch }
-}
-
 // === 工具白名单 / 执行 ===
 
 // buildToolSpecs 组装本轮工具列表。当前所有模式 / 角色拿到的工具表一致(模式与角色限制都靠
@@ -1675,7 +1677,7 @@ var fileToolNames = map[string]bool{"Read": true, "Write": true, "Update": true}
 // 部分模型把 Update 的 path 排在参数最后、偶尔整段漏掉(issue #81),导致第一次 Update 因
 // "path 参数为空"失败、再重试才成。此时用 lastFile 兜底回填 path —— 只对 Update 生效
 // (它带 old_string,补错文件会因匹配不到而安全失败;Write 是创建/覆盖,绝不猜路径)。
-func executeTool(tc ToolCall, mode AgentMode, lastFile *string) tools.ToolResult {
+func executeTool(ctx context.Context, tc ToolCall, mode AgentMode, lastFile *string) tools.ToolResult {
 	t := tools.Find(tc.Function.Name)
 	if t == nil {
 		return tools.ToolResult{
@@ -1716,7 +1718,7 @@ func executeTool(tc ToolCall, mode AgentMode, lastFile *string) tools.ToolResult
 	// 纵深防御:Executor 为 nil 的工具(SwitchModel / CreatePlan 等)预期在主/子 agent
 	// 工具循环里被拦截,不应该走到这里。一旦走到,直接调 nil 会段错误整个进程崩。
 	// 退而返回失败给 LLM,让它自纠或交给上层重试,而不是 panic。
-	if t.Executor == nil {
+	if t.Executor == nil && t.ExecuteContext == nil {
 		return tools.ToolResult{
 			Output:  fmt.Sprintf("工具 %s 不能直接执行(应在 agent 循环内被拦截);请用别的工具完成此步骤", t.Name),
 			Success: false,
@@ -1724,7 +1726,7 @@ func executeTool(tc ToolCall, mode AgentMode, lastFile *string) tools.ToolResult
 	}
 	// 唯一收口:所有真正执行的工具(Read/Bash/Grep/WebFetch/MCP 等,主 agent / 子 agent / Explore 都走这里)
 	// 的返回值在进会话历史前统一限幅,防止单条超大结果撑爆上下文(issue #135)。
-	res := runExecutorGuarded(t, args)
+	res := runExecutorGuarded(ctx, t, args)
 	res.Output = clampToolOutput(t.Name, res.Output)
 	return res
 }
@@ -1758,7 +1760,10 @@ var fsToolTimeout = map[string]time.Duration{
 // 已陷在内核 read() 里的 goroutine;但 done 为带缓冲 channel,系统调用一旦最终返回
 // goroutine 就能写入并退出,不会泄漏(只有真正永不返回的病态 fd 会留一个孤儿 goroutine,
 // 这是无 context 取消能力下可接受的代价——关键是工具循环已经解开了)。
-func runExecutorGuarded(t *tools.Tool, args map[string]any) tools.ToolResult {
+func runExecutorGuarded(ctx context.Context, t *tools.Tool, args map[string]any) tools.ToolResult {
+	if t.ExecuteContext != nil {
+		return t.ExecuteContext(ctx, args)
+	}
 	d, guarded := fsToolTimeout[t.Name]
 	if !guarded {
 		return t.Executor(args)

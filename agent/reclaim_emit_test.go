@@ -50,7 +50,7 @@ func TestStartStream_EmitsContextReclaimed(t *testing.T) {
 		BaseURL: url, Model: "m", APIKey: "k",
 		ContextWindow: ctxWin, MaxTokens: 256,
 	}}
-	_, ch := StartStream(context.Background(), cfg, hist,
+	ch := StartStream(context.Background(), cfg, hist,
 		AgentMode_Auto, t.TempDir(), "", "", "flash", WorkingModeDefault)
 
 	var got []ContextReclaimedMsg
@@ -86,7 +86,7 @@ func TestStartStream_NoReclaimWhenSmall(t *testing.T) {
 		BaseURL: url, Model: "m", APIKey: "k",
 		ContextWindow: 200000, MaxTokens: 256,
 	}}
-	_, ch := StartStream(context.Background(), cfg,
+	ch := StartStream(context.Background(), cfg,
 		[]ChatMessage{{Role: "user", Content: "你好"}},
 		AgentMode_Auto, t.TempDir(), "", "", "flash", WorkingModeDefault)
 

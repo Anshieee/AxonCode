@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"axoncode/agent"
-	"axoncode/session"
+	"axoncode/runner"
 	"axoncode/web"
 
 	"charm.land/lipgloss/v2"
@@ -116,7 +116,6 @@ func (m *model) loadCurrentConversation() {
 	m.plan = nil
 	m.planKind = ""
 	m.lastUsage = nil
-	m.pendingUserText = ""
 	// 切会话:影子档位归零;代数 +1 让另一会话在飞的影子结果 gen 失配被丢弃(不串台存错会话)。
 	m.shadowDonePct = 0
 	m.compactGen++
@@ -133,7 +132,7 @@ func (m *model) loadCurrentConversation() {
 				PromptCacheMissTokens: u.PromptCacheMissTokens,
 			}
 		}
-		if gobHistory, fromJSONL := readConversationHistory(m.session); len(gobHistory) > 0 {
+		if gobHistory, fromJSONL := runner.LoadHistory(m.session); len(gobHistory) > 0 {
 			if gobHistory[0].Role == "system" {
 				gobHistory = gobHistory[1:]
 			}
@@ -164,21 +163,6 @@ func (m *model) loadCurrentConversation() {
 	// 终端 /new、/sessions 与 web 按钮都经此函数,故 web 镜像两边都能跟上。
 	m.broadcastSessionLoaded()
 	m.broadcastControlState()
-}
-
-func readConversationHistory(sess *session.Manager) ([]agent.ChatMessage, bool) {
-	var history []agent.ChatMessage
-	if err := sess.LoadGob("history.gob", &history); err == nil {
-		return history, false
-	}
-	turns := 20
-	if sess.LoadSummary() != "" {
-		turns = 10
-	}
-	for _, entry := range sess.LoadConversationTurns(turns) {
-		history = append(history, agent.ChatMessage{Role: entry.Role, Content: entry.Content})
-	}
-	return history, true
 }
 
 // maybeSetConvTitle 在对话还没标题时,用当前这条用户输入当标题(截断)。

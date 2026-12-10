@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"axoncode/agent"
+	"axoncode/runner"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -14,7 +15,7 @@ import (
 func compactedTestModel(usage *agent.UsageInfo) model {
 	m := model{}
 	m.chatContent = newChatLog(1 << 20)
-	m.streamCh = make(chan tea.Msg, 4)
+	m.turn = &runner.Turn{}
 	m.lastUsage = usage
 	return m
 }

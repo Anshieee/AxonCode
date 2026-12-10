@@ -7,13 +7,11 @@ import (
 	"testing"
 
 	"axoncode/tools"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 // fakeStream 按预设序列依次返回每轮的 content;到末尾后一直返回最后一项。
-func fakeStream(seq []string, calls *int) func(context.Context, string, string, string, []ChatMessage, int, []tools.OpenAIToolSpec, string, string, chan<- tea.Msg) (string, string, []ToolCall, string, *UsageInfo, error) {
-	return func(ctx context.Context, apiKey, baseURL, modelID string, convo []ChatMessage, maxTokens int, toolSpecs []tools.OpenAIToolSpec, reasoningEffort, thinking string, ch chan<- tea.Msg) (string, string, []ToolCall, string, *UsageInfo, error) {
+func fakeStream(seq []string, calls *int) func(context.Context, string, string, string, []ChatMessage, int, []tools.OpenAIToolSpec, string, string, chan<- Event) (string, string, []ToolCall, string, *UsageInfo, error) {
+	return func(ctx context.Context, apiKey, baseURL, modelID string, convo []ChatMessage, maxTokens int, toolSpecs []tools.OpenAIToolSpec, reasoningEffort, thinking string, ch chan<- Event) (string, string, []ToolCall, string, *UsageInfo, error) {
 		i := *calls
 		*calls++
 		if i >= len(seq) {
@@ -130,7 +128,7 @@ func TestRunSubAgent_StructuredOutputTool(t *testing.T) {
 	orig := streamOnceFn
 	defer func() { streamOnceFn = orig }()
 	calls := 0
-	streamOnceFn = func(ctx context.Context, apiKey, baseURL, modelID string, convo []ChatMessage, maxTokens int, toolSpecs []tools.OpenAIToolSpec, reasoningEffort, thinking string, ch chan<- tea.Msg) (string, string, []ToolCall, string, *UsageInfo, error) {
+	streamOnceFn = func(ctx context.Context, apiKey, baseURL, modelID string, convo []ChatMessage, maxTokens int, toolSpecs []tools.OpenAIToolSpec, reasoningEffort, thinking string, ch chan<- Event) (string, string, []ToolCall, string, *UsageInfo, error) {
 		calls++
 		// 正文随便写点 markdown,真正的结果走工具调用的 arguments。
 		return "我看完了,提交结果。", "", []ToolCall{{

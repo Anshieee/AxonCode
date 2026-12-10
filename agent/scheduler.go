@@ -3,8 +3,6 @@ package agent
 import (
 	"context"
 	"sync"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 // schedulerNode 是 DAG 中的一个执行单元。
@@ -49,7 +47,7 @@ func flattenPlans(plans []PlanItem) []schedulerNode {
 // ctx 取消时,已启动的节点仍继续(子 agent 自己检测 ctx),等待中的节点标 Blocked。
 // statusCh 非 nil 时,状态变化通过 TaskStatusMsg 同步给 UI。
 // 返回的 nodes 含最终 Status 与 Summary。
-func runDAG(ctx context.Context, nodes []schedulerNode, exec executeFunc, statusCh chan<- tea.Msg) []schedulerNode {
+func runDAG(ctx context.Context, nodes []schedulerNode, exec executeFunc, statusCh chan<- Event) []schedulerNode {
 	if len(nodes) == 0 {
 		return nodes
 	}

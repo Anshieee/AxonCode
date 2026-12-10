@@ -19,7 +19,6 @@ import (
 
 // Server 是本地 web dashboard 的 HTTP 服务。默认绑 127.0.0.1(仅本机),带随机 token 防未授权访问。
 // 可由调用方指定绑定地址(如 0.0.0.0)对外暴露 —— 见 Listen 的安全说明。
-// 输入回注通过 OnInput/OnReview 回调解耦,由 tui/run.go 注入(内部调 program.Send)。
 type Server struct {
 	hub   *Hub
 	token string
@@ -28,27 +27,27 @@ type Server struct {
 
 	// 回调:浏览器提交输入 / review 确认时触发。由调用方注入。
 	OnInput     func(text string)
-	OnReview    func(approve bool)
-	OnAskAnswer func(answer string) // AskUser 选择题:浏览器回传的答案 JSON
-	OnInterrupt func()              // 浏览器点"停止":中断当前执行(等价终端 Esc)
+	OnReview    func(id uint64, approve bool) bool
+	OnAskAnswer func(id uint64, answer string) bool
+	OnInterrupt func() // 浏览器点"停止":中断当前执行(等价终端 Esc)
 
 	// OnListFiles 返回工作区文件相对路径列表,供前端 @ 文件选择器使用。由调用方注入
 	// (web 包不能依赖 tui —— tui 已依赖 web,会成环;遍历逻辑在 tui 侧,经回调注入)。
 	OnListFiles func() []string
 
 	// 控制类回调:浏览器点按钮 → 注入回 TUI(同样经 program.Send,走相同 Update 逻辑)。
-	OnNewSession     func()             // 新建会话(/new)
-	OnSwitchSession  func(id string)    // 切换会话(/sessions 点击)
+	OnNewSession     func()                 // 新建会话(/new)
+	OnSwitchSession  func(id string)        // 切换会话(/sessions 点击)
 	OnRenameSession  func(id, title string) // 重命名会话
-	OnDeleteSession  func(id string)    // 删除会话
-	OnSetModel       func(role string) // 路由 auto/flash/pro
-	OnSetMode        func(mode string) // 权限模式 plan/auto/review
-	OnSetSandbox     func(mode string) // 沙箱 off/native/docker
-	OnSetWorkingMode func(mode string) // 工作模式 karpathy/openspec/superpowers
-	OnSetLang        func(lang string) // 界面语言 zh/en
+	OnDeleteSession  func(id string)        // 删除会话
+	OnSetModel       func(role string)      // 路由 auto/flash/pro
+	OnSetMode        func(mode string)      // 权限模式 plan/auto/review
+	OnSetSandbox     func(mode string)      // 沙箱 off/native/docker
+	OnSetWorkingMode func(mode string)      // 工作模式 karpathy/openspec/superpowers
+	OnSetLang        func(lang string)      // 界面语言 zh/en
 
 	// 左栏操作:压缩会话 / MCP 增删(均需动 live agent 状态,经回调注入)。
-	OnCompact   func()                 // 手动压缩当前会话(等价 /compact)
+	OnCompact   func()                     // 手动压缩当前会话(等价 /compact)
 	OnMcpAdd    func(cfg mcp.ServerConfig) // 添加 MCP server 并连接
 	OnMcpDelete func(name string)          // 删除 MCP server 并断连
 }
@@ -328,33 +327,37 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Approve bool `json:"approve"`
+		RequestID uint64 `json:"requestId"`
+		Approve   bool   `json:"approve"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if s.OnReview != nil {
-		s.OnReview(body.Approve)
+	if s.OnReview == nil || !s.OnReview(body.RequestID, body.Approve) {
+		http.Error(w, "review request is no longer pending", http.StatusConflict)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleAskAnswer 接收浏览器对 AskUser 选择题的作答(answer 为答案 JSON 字符串),回注 TUI。
+// handleAskAnswer 接收浏览器对 AskUser 选择题的作答(answer 为答案 JSON 字符串)。
 func (s *Server) handleAskAnswer(w http.ResponseWriter, r *http.Request) {
 	if !s.authed(r) || r.Method != http.MethodPost {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	var body struct {
-		Answer string `json:"answer"`
+		RequestID uint64 `json:"requestId"`
+		Answer    string `json:"answer"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if s.OnAskAnswer != nil {
-		s.OnAskAnswer(body.Answer)
+	if s.OnAskAnswer == nil || !s.OnAskAnswer(body.RequestID, body.Answer) {
+		http.Error(w, "question is no longer pending", http.StatusConflict)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

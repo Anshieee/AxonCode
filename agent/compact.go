@@ -324,6 +324,11 @@ func EstimatePromptTokens(workspace, skillCatalog, summary string, history []Cha
 // lastSystemPrompt 为空(无快照)时退回冷路径:compressionPrompt 当 system + 拍平历史。
 func RunCompression(lastSystemPrompt, lastToolSpecsJSON string, history []ChatMessage, entry ModelEntry, ctxWin int) (
 	summary string, cutIdx int, compressedTurns int, err error) {
+	return runCompression(context.Background(), lastSystemPrompt, lastToolSpecsJSON, history, entry, ctxWin)
+}
+
+func runCompression(parent context.Context, lastSystemPrompt, lastToolSpecsJSON string, history []ChatMessage, entry ModelEntry, ctxWin int) (
+	summary string, cutIdx int, compressedTurns int, err error) {
 
 	// 轮数按 isTurnBoundary(user 或 assistant)计:一个 user 消息 + 几十轮工具调用同样是几十轮对话,
 	// 只数 user 会把这种长任务会话判成"轮数不足"而永远压不动(issue #201)。
@@ -391,7 +396,7 @@ func RunCompression(lastSystemPrompt, lastToolSpecsJSON string, history []ChatMe
 	summaryMax := min(max(ctxWin*3/100, 256), maxSummaryTokens)
 
 	// 硬超时:卡住的摘要请求不会永久占住压缩锁(否则压缩全堵死)。随窗口放宽,见 compactionTimeout。
-	ctx, cancel := context.WithTimeout(context.Background(), compactionTimeout(ctxWin))
+	ctx, cancel := context.WithTimeout(parent, compactionTimeout(ctxWin))
 	defer cancel()
 
 	if lastSystemPrompt != "" {

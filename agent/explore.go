@@ -1,12 +1,10 @@
 package agent
 
 import (
-	"context"
 	"axoncode/tools"
+	"context"
 	"fmt"
 	"strings"
-
-	tea "charm.land/bubbletea/v2"
 )
 
 // exploreToolNames 是「探索」子 agent 允许的工具(只读)。两类目标:
@@ -106,7 +104,7 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 	toolSpecs := buildExploreToolSpecs()
 
 	// 静默 channel:streamOnce 的 TokenMsg 不进 UI,内部 drain 掉(探索中间过程对用户隐藏)。
-	silent := make(chan tea.Msg, 64)
+	silent := make(chan Event, 64)
 	drained := make(chan struct{})
 	go func() {
 		for range silent {
@@ -167,7 +165,7 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 		roundProgress := false
 		for _, tc := range toolCalls {
 			// 以 plan 模式执行:工具表已只含只读工具,这里再加一道 plan 硬拦兜底(issue #108 同款)。
-			result := executeTool(tc, AgentMode_Plan, &lastFile)
+			result := executeTool(ctx, tc, AgentMode_Plan, &lastFile)
 			if result.Success {
 				roundProgress = true
 			}

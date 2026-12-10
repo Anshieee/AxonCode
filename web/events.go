@@ -1,16 +1,12 @@
-// Package web 提供 axoncode 的本地 web dashboard:把终端 TUI 正在跑的同一个会话
-// 通过 SSE 实时镜像到浏览器,并把浏览器的输入 / review 确认注入回 TUI。
-//
-// 设计要点:
-//   - agent loop 完全不动 —— 它本来就把事件发到 channel,TUI 的 Update() 每条消息过一次,
-//     那里顺手 Broadcast 给本包的 Hub。
-//   - 本包不 import tui,避免循环依赖;输入回注通过 Server 上的回调(由 tui/run.go 注入)。
+// Package web serves the local dashboard and projects runtime events to SSE.
 package web
 
 import (
-	"axoncode/agent"
+	"context"
+	"errors"
 
-	tea "charm.land/bubbletea/v2"
+	"axoncode/agent"
+	"axoncode/runner"
 )
 
 // Event 是发往浏览器的统一事件(SSE data 即它的 JSON)。
@@ -47,7 +43,8 @@ type Event struct {
 	Usage *Usage `json:"usage,omitempty"`
 
 	// review_request / review_resolved
-	Approve *bool `json:"approve,omitempty"`
+	Approve   *bool  `json:"approve,omitempty"`
+	RequestID uint64 `json:"requestId,omitempty"`
 
 	// ask_request(LLM 发起的选择题弹窗);ask_resolved 时为空
 	Questions []agent.AskQuestion `json:"questions,omitempty"`
@@ -78,12 +75,36 @@ type Usage struct {
 	CacheMiss        int `json:"cacheMiss"`
 }
 
-// ToWebEvent 把一个 agent tea.Msg 映射成 web Event。
-// 第二个返回值 false 表示该消息与 web 无关(不广播)。
-// user_message / review_request / review_resolved 由 tui 侧直接构造 Event,不经过这里。
-// TokenMsg 也不在这里映射:助手正文由 tui 的 TokenMsg 分支显式广播(和写入对话区同一处)。
-func ToWebEvent(msg tea.Msg) (Event, bool) {
+// ObserveTurn projects the runtime stream without waiting for the terminal to render it.
+func (h *Hub) ObserveTurn(event runner.Event) {
+	if event.RequestID != 0 {
+		switch msg := event.Message.(type) {
+		case agent.ToolCallStartMsg:
+			if event.Resolved {
+				h.Broadcast(Event{Kind: "review_resolved"})
+				return
+			}
+			h.Broadcast(Event{Kind: "tool_call", Name: msg.Name, Args: msg.Args})
+			h.Broadcast(Event{Kind: "review_request", RequestID: event.RequestID, Name: msg.Name, Args: msg.Args})
+			return
+		case agent.AskUserMsg:
+			if event.Resolved {
+				h.Broadcast(Event{Kind: "ask_resolved"})
+			} else {
+				h.Broadcast(Event{Kind: "ask_request", RequestID: event.RequestID, Questions: msg.Questions})
+			}
+			return
+		}
+	}
+	if ev, ok := toWebEvent(event.Message); ok {
+		h.Broadcast(ev)
+	}
+}
+
+func toWebEvent(msg agent.Event) (Event, bool) {
 	switch m := msg.(type) {
+	case agent.TokenMsg:
+		return Event{Kind: "token", Text: string(m)}, m != ""
 	case agent.ReasoningTokenMsg:
 		return Event{Kind: "reasoning_token", Text: string(m)}, true
 	case agent.ToolCallStartMsg:
@@ -107,6 +128,9 @@ func ToWebEvent(msg tea.Msg) (Event, bool) {
 	case agent.StreamDoneMsg:
 		return Event{Kind: "done"}, true
 	case agent.StreamErrMsg:
+		if errors.Is(m.Err, context.Canceled) {
+			return Event{Kind: "interrupted"}, true
+		}
 		if m.Err == nil {
 			return Event{Kind: "done"}, true
 		}

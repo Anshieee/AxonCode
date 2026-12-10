@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -15,11 +16,12 @@ const (
 
 // Tool 工具定义
 type Tool struct {
-	Name        string                               `json:"name"`
-	Description string                               `json:"description"`
-	Parameters  ToolParam                            `json:"parameters"`
-	Executor    func(args map[string]any) ToolResult `json:"-"`
-	ReadOnly    bool                                 `json:"-"`
+	Name           string                                           `json:"name"`
+	Description    string                                           `json:"description"`
+	Parameters     ToolParam                                        `json:"parameters"`
+	Executor       func(args map[string]any) ToolResult             `json:"-"`
+	ExecuteContext func(context.Context, map[string]any) ToolResult `json:"-"`
+	ReadOnly       bool                                             `json:"-"`
 }
 
 // ToolParam 工具参数 schema（OpenAI function calling 格式）
@@ -300,8 +302,9 @@ var Tools = []Tool{
 			},
 			Required: []string{"command"},
 		},
-		Executor: RunCommand,
-		ReadOnly: false,
+		Executor:       RunCommand,
+		ExecuteContext: RunCommandContext,
+		ReadOnly:       false,
 	},
 	{
 		Name:        "BashOutput",

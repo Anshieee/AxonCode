@@ -4,6 +4,7 @@ import (
 	"axoncode/agent"
 	"axoncode/agent/router"
 	"axoncode/mcp"
+	"axoncode/runner"
 	"axoncode/session"
 	"axoncode/skill"
 	"axoncode/tools"
@@ -191,7 +192,8 @@ type model struct {
 	workingMode agent.WorkingMode // 工作模式 kp/openspec/sp(默认 kp);每轮注入对应 skill 引导;按 session 保存/恢复
 	history     []agent.ChatMessage
 
-	streamCh <-chan tea.Msg
+	runner *runner.Runner
+	turn   *runner.Turn
 
 	status    string
 	streaming bool
@@ -215,8 +217,6 @@ type model struct {
 	// 参考 free-code 的 pastedContents 机制。短粘贴(< 阈值)不走这里,直接进输入框。
 	pastedTexts map[int]string
 	nextPasteID int
-
-	currentReply *strings.Builder
 
 	// 待发送的图片已落盘文件路径,Ctrl+V 累加,enter 后清空。
 	// 不在内存里囤 PNG 字节是为了:(a) 让 img_ocr 工具能凭路径读;
@@ -338,8 +338,8 @@ type model struct {
 	// compactingInTurn:agent 在**一轮进行中**做自动压缩期间为 true(CompactingMsg 置位,
 	// CompactedMsg / CompactFailedMsg 复位)。只改活动状态行的文案,**不参与输入拦截** ——
 	// 此刻必然 streaming==true,用户输入本来就走排队(见 Enter 分支),不需要也不该再加一道锁:
-	// 复位靠消息,而中断时在途消息会被 drainAndDiscard 丢掉,真加了锁就可能永久锁死输入框。
-	// 保险起见 StreamDone / StreamErr / interruptStream 也都会清它。
+	// 复位靠消息,而中断时终止事件会复位标记,真加了锁就可能永久锁死输入框。
+	// 完成、失败和中断事件都清除该标记。
 	compactingInTurn bool
 
 	// 影子热压(shadow checkpoint):轮末上下文跨过 shadowPoints(30/45/60%)时,后台预算一份 checkpoint+cut
@@ -351,27 +351,22 @@ type model struct {
 	shadowDonePct int
 	compactGen    int
 
-	// pendingUserText:本轮用户输入「展开后的全文」,发送时暂存、本轮成功后才写入 jsonl
-	// (连同 assistant)。长文本粘贴在此已是展开态,落盘保存的是完整正文,正确。
-	// 注意:jsonl 要全文,但输入框回填(打断/中断时)绝不能填全文 —— 4000 上限的输入框
-	// 装不下 190 行,会被截断丢失。所以回填另用 pendingInputOriginal(见下)。
-	pendingUserText string
 	// pendingInputOriginal:本轮用户输入「原始形态」(含长文本粘贴占位符 [Pasted text #N +X lines],
 	// 未展开)。仅供「打断后回填输入框」使用,保持占位符形态避免塞爆输入框被截断。
-	// 与 pendingUserText 区分:后者展开后用于 jsonl 落盘,前者占位符用于输入框回填。
+	// 保留占位符以便打断后恢复原稿。
 	pendingInputOriginal string
 
 	// review 模式审核状态
-	reviewPending  bool
-	reviewCh       chan bool
-	reviewToolName string
-	reviewToolArgs string
-	reviewYesNo    bool // true=YES, false=NO
+	reviewPending   bool
+	reviewRequestID uint64
+	reviewToolName  string
+	reviewToolArgs  string
+	reviewYesNo     bool // true=YES, false=NO
 
 	// AskUser 选择题弹窗状态(LLM 主动发起,复用 review 的阻塞-恢复骨架)。
 	// askPending=true 时路由按键到弹窗。askSelected[题][选项] 是勾选态。
 	askPending   bool
-	askCh        chan string
+	askRequestID uint64
 	askQuestions []agent.AskQuestion
 	askSelected  [][]bool
 	askQIdx      int  // 当前题
@@ -483,9 +478,6 @@ type model struct {
 	turnOutputChars int           // 本轮 assistant content 累计字符数(只算 content,跳过 reasoning)
 	turnToolCalls   int           // 本轮工具调用次数,流结束时打进"完成"行
 
-	// cancelAgent 取消后台 agent 的 context。ESC 中断时调用,真正终止 HTTP 请求和工具调用。
-	cancelAgent context.CancelFunc
-
 	// lastUsage 上一轮主 agent 的 API token 用量,含缓存命中信息。
 	lastUsage *agent.UsageInfo
 
@@ -508,50 +500,27 @@ type model struct {
 // webInputMsg 是浏览器提交的输入,经 program.Send 注入,走和终端 Enter 完全相同的提交逻辑。
 type webInputMsg struct{ text string }
 
-// webReviewMsg 是浏览器的 review 确认,经 program.Send 注入,复用终端同一个 ReviewCh(先到先得)。
-type webReviewMsg struct{ approve bool }
-
-// webAskAnswerMsg 是浏览器对 AskUser 选择题的作答(answer = 答案 JSON),复用终端同一个 askCh(先到先得)。
-type webAskAnswerMsg struct{ answer string }
-
-// webInterruptMsg 是浏览器点"停止":中断当前执行,等价于终端按 Esc。
-type webInterruptMsg struct{}
-
 // 左栏操作:压缩会话 / MCP 增删(经 program.Send 注入,走相同 Update)。
 type webCompactMsg struct{}
 type webMcpAddMsg struct{ cfg mcp.ServerConfig }
 type webMcpDeleteMsg struct{ name string }
 
-// interruptStream 中断当前后台 agent:取消 context(真正终止 HTTP 请求与工具调用)、
-// 清理 review/ask 的等待通道防 goroutine 泄漏、drain channel、复位为 idle,并广播 interrupted
-// 让浏览器端同步停下(取消时 agent 因 context.Canceled 静默 return,不会自己发 done/error)。
-// 终端 Esc 与浏览器"停止"共用这一段。调用前应确认 m.streaming && m.streamCh != nil。
-func (m model) interruptStream() model {
-	if m.cancelAgent != nil {
-		m.cancelAgent()
-		m.cancelAgent = nil
-	}
-	if m.reviewPending && m.reviewCh != nil {
-		m.reviewCh <- false
-		m.reviewPending = false
-		m.reviewCh = nil
-	}
-	if m.askPending && m.askCh != nil {
-		m.askCh <- ""
-		m.askPending = false
-		m.askCh = nil
-	}
-	if m.streamCh != nil {
-		drainAndDiscard(m.streamCh)
-		m.streamCh = nil
-	}
+// finishInterrupted applies the runtime's cancellation event to terminal state.
+func (m model) finishInterrupted() model {
+	m.turn = nil
+	m.reviewPending = false
+	m.reviewRequestID = 0
+	m.askPending = false
+	m.askRequestID = 0
 	m.streaming = false
 	m.thinking = false
-	m.compactingInTurn = false // 兜底:轮内压缩的复位消息可能被 drainAndDiscard 丢掉
+	m.compactingInTurn = false
 	m.status = "idle"
+	m.activeTool = ""
+	m.retryNotice = ""
 	m.chatContent.Append(T("misc.interrupted"))
-	m.queuedInput = nil // 中止本轮 → 丢弃排队消息,不再自动续发
-	m.broadcast(web.Event{Kind: "interrupted"})
+	m.queuedInput = nil
+	m.refreshViewport()
 	return m
 }
 
@@ -565,9 +534,6 @@ type webSetModeMsg struct{ mode string }            // 权限模式 plan/auto/re
 type webSetSandboxMsg struct{ mode string }         // 沙箱 off/native/docker
 type webSetWorkingModeMsg struct{ mode string }     // 工作模式
 type webSetLangMsg struct{ lang string }            // 界面语言 zh/en
-
-// reviewResultMsg 审核完成后从 goroutine 发回,恢复流监听。
-type reviewResultMsg struct{}
 
 // compressionResultMsg 会话压缩完成后的结果,由异步 tea.Cmd 发回 Update。
 type compressionResultMsg struct {
@@ -698,7 +664,7 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 	}
 	loader := skill.New(workspaceSkillDirs, globalSkillDirs)
 	tools.SetSkillLoader(loader)
-	skillCatalog := buildSkillCatalog(loader)
+	skillCatalog := skill.Catalog(loader)
 
 	// workflow:.axoncode/workflows/*.js(项目级覆盖全局),/workflow 命令加载执行。
 	wfProjectDirs, wfGlobalDirs := workflow.DefaultDirs(wd, home)
@@ -742,7 +708,6 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 		skillAddInput:     ski,
 		webConfigInput:    wci,
 		chatContent:       newChatLog(maxChatBytes),
-		currentReply:      &strings.Builder{},
 		chatViewport:      vp,
 		input:             ti,
 		models:            models,
@@ -776,7 +741,7 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 	// 待用户首次发送消息时再懒新建会话目录，旧会话完整保留在 /sessions 中随时可切回。
 	m.restoreModelPin("")
 	if sess != nil {
-		history, _ := readConversationHistory(sess)
+		history, _ := runner.LoadHistory(sess)
 		if len(history) > 0 || sess.LoadSummary() != "" {
 			if sess.ConvTitle() == "" {
 				if t := firstUserText(history); t != "" {
@@ -1079,7 +1044,6 @@ func (m *model) applyStaleShadow() {
 func (m model) submitUserInput(input string) (model, tea.Cmd) {
 	// 暂存「原始输入」(含长文本粘贴占位符、未展开):专供打断后回填输入框,
 	// 必须保持占位符形态 —— 否则 190 行全文塞回 4000 上限的输入框会被截断、丢失。
-	// 展开后的全文另存 pendingUserText(下方),只用于本轮成功后的 jsonl 落盘。
 	m.pendingInputOriginal = input
 	// 发送前先回收已无引用的长文本全文(避免 pastedTexts 随会话累积泄漏)。
 	m.prunePastedTexts()
@@ -1146,15 +1110,12 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 	if m.maybeSetConvTitle(input) {
 		m.broadcastSessions()
 	}
-	// 用户输入先暂存,本轮成功后(StreamDoneMsg)才写 jsonl —— 失败的轮次不留孤儿记录。
-	m.pendingUserText = input
 	m.broadcast(web.Event{Kind: "user_message", Text: input})
 	m.attachedImagePaths = nil
 
 	m.status = "thinking"
 	m.streaming = true
 	m.thinking = true
-	m.currentReply.Reset()
 
 	// 仪表盘:开计时,快照本轮输入字符数,输出归零
 	m.turnStartedAt = time.Now()
@@ -1164,9 +1125,6 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 	m.activeTool = ""
 
 	m.refreshViewport()
-
-	var cmds []tea.Cmd
-	cmds = append(cmds, m.spinner.Tick)
 
 	// 每次新用户消息开始,角色重置回 flash;agent 内部 keyword router 决定本轮真实模型。
 	m.activeModelRole = "flash"
@@ -1179,27 +1137,8 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 	m.plan = nil
 	m.planKind = ""
 
-	workspace, _ := os.Getwd()
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancelAgent = cancel
-	// 把各模型的视觉能力塞进传给 agent 的配置:agent 发带图请求前据此渲染 base64 / 路径+OCR。
-	models := m.models
-	models.Flash.Vision = m.visionByModel[modelCapKey(models.Flash)]
-	models.Pro.Vision = m.visionByModel[modelCapKey(models.Pro)]
-	cmd, ch := agent.StartStream(
-		ctx,
-		models,
-		m.history,
-		m.mode,
-		workspace,
-		m.skillCatalog,
-		m.summary,
-		m.modelPin,
-		m.workingMode,
-	)
-	m.streamCh = ch
-	cmds = append(cmds, cmd)
-	return m, tea.Batch(cmds...)
+	cmd := m.startChatTurn(input)
+	return m, tea.Batch(m.spinner.Tick, cmd)
 }
 
 func (m model) Init() tea.Cmd {
@@ -1244,50 +1183,15 @@ func ForceGraphemeCmd() tea.Cmd {
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
-	// web 镜像:agent 的每条流式消息恰好过一次 Update,这里统一映射并广播给浏览器。
-	// 非 agent 消息(按键 / tick 等)ToWebEvent 返回 false,不广播。hub==nil 时 broadcast 跳过。
-	if ev, ok := web.ToWebEvent(msg); ok {
-		m.broadcast(ev)
-	}
-
 	switch msg := msg.(type) {
+	case turnEventMsg:
+		return m.updateTurn(msg)
 
 	case webInputMsg:
 		// 浏览器提交的输入,走和终端 Enter 完全相同的提交逻辑。
 		var cmd tea.Cmd
 		m, cmd = m.submitUserInput(msg.text)
 		return m, cmd
-
-	case webReviewMsg:
-		// 浏览器的 review 确认,复用终端同一个 ReviewCh(先到先得)。
-		if m.reviewPending {
-			m.reviewCh <- msg.approve
-			m.reviewPending = false
-			m.broadcast(web.Event{Kind: "review_resolved"})
-			m.refreshViewport()
-			return m, func() tea.Msg { return reviewResultMsg{} }
-		}
-		return m, nil
-
-	case webAskAnswerMsg:
-		// 浏览器对 AskUser 选择题的作答,复用终端同一个 askCh(先到先得)。
-		if m.askPending {
-			m.askCh <- msg.answer
-			m.askPending = false
-			m.broadcast(web.Event{Kind: "ask_resolved"})
-			m.refreshViewport()
-			return m, func() tea.Msg { return reviewResultMsg{} }
-		}
-		return m, nil
-
-	case webInterruptMsg:
-		// 浏览器点"停止":等价于终端按 Esc,中断当前执行。
-		if m.streaming && m.streamCh != nil {
-			m = m.interruptStream()
-			m.refreshViewport()
-			return m, nil
-		}
-		return m, nil
 
 	case webCompactMsg:
 		// 浏览器点"压缩会话":等价于 /compact。
@@ -2244,19 +2148,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				// 折叠成 kindSystem 档案段留在 scrollback:问题 + 已选答案,作答有痕(issue #134)。
-				m.chatContent.Open(kindSystem, m.askRecord(false))
-				m.askCh <- m.buildAskAnswer()
-				m.askPending = false
-				m.broadcast(web.Event{Kind: "ask_resolved"})
-				m.refreshViewport()
-				return m, func() tea.Msg { return reviewResultMsg{} }
+				if m.turn.Answer(m.askRequestID, m.buildAskAnswer()) {
+					m.chatContent.Open(kindSystem, m.askRecord(false))
+					m.askPending = false
+					m.refreshViewport()
+				}
+				return m, nil
 			case "esc", "ctrl+c":
-				m.chatContent.Open(kindSystem, m.askRecord(true))
-				m.askCh <- ""
-				m.askPending = false
-				m.broadcast(web.Event{Kind: "ask_resolved"})
-				m.refreshViewport()
-				return m, func() tea.Msg { return reviewResultMsg{} }
+				if m.turn.Answer(m.askRequestID, "") {
+					m.chatContent.Open(kindSystem, m.askRecord(true))
+					m.askPending = false
+					m.refreshViewport()
+				}
+				return m, nil
 			case "pgup", "pgdown", "pageup", "pagedown", "ctrl+u", "ctrl+d":
 				// 卡片已内联进对话流:翻页键照常滚动 chat 回看历史,不被选项交互吞掉(issue #134)。
 				// home/end 不在此列 —— 在「其他」行它们是行首/行尾,归输入框(下面的兜底分支)。
@@ -2296,22 +2200,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.reviewYesNo = !m.reviewYesNo
 				m.refreshViewport()
 				return m, nil
-			case "enter":
-				m.reviewCh <- m.reviewYesNo
-				m.reviewPending = false
-				m.broadcast(web.Event{Kind: "review_resolved"})
-				m.refreshViewport()
-				return m, func() tea.Msg {
-					return reviewResultMsg{}
+			case "enter", "esc", "ctrl+c":
+				if m.turn.Review(m.reviewRequestID, msg.String() == "enter" && m.reviewYesNo) {
+					m.reviewPending = false
+					m.refreshViewport()
 				}
-			case "esc", "ctrl+c":
-				m.reviewCh <- false
-				m.reviewPending = false
-				m.broadcast(web.Event{Kind: "review_resolved"})
-				m.refreshViewport()
-				return m, func() tea.Msg {
-					return reviewResultMsg{}
-				}
+				return m, nil
 			}
 			return m, nil
 		}
@@ -2444,47 +2338,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			//   - 任何时候窗口内第二次:tea.Quit
 			now := time.Now()
 			if !m.lastCtrlCAt.IsZero() && now.Sub(m.lastCtrlCAt) <= ctrlcExitWindow {
-				// 第二次,窗口内,退
-				if m.streaming && m.cancelAgent != nil {
-					m.cancelAgent()
-					m.cancelAgent = nil
-				}
-				// 清理 reviewCh,防止 agent goroutine 泄漏
-				if m.reviewPending && m.reviewCh != nil {
-					m.reviewCh <- false
-					m.reviewPending = false
-					m.reviewCh = nil
-				}
-				if m.streamCh != nil {
-					drainAndDiscard(m.streamCh)
-				}
+				// Run cancels any active turn when the program exits.
 				return m, tea.Quit
 			}
 			// 第一次(或上一次已过期)
 			m.lastCtrlCAt = now
-			if m.streaming {
-				// 顺手把流取消了(等同 Esc)。这样用户单按一次就停,不需要先 Esc 再 Ctrl+C。
-				if m.cancelAgent != nil {
-					m.cancelAgent()
-					m.cancelAgent = nil
-				}
-				// 清理 reviewCh,防止 agent goroutine 泄漏
-				if m.reviewPending && m.reviewCh != nil {
-					m.reviewCh <- false
-					m.reviewPending = false
-					m.reviewCh = nil
-				}
-				if m.streamCh != nil {
-					drainAndDiscard(m.streamCh)
-					m.streamCh = nil
-				}
-				m.streaming = false
-				m.thinking = false
-				m.compactingInTurn = false // 兜底:轮内压缩的复位消息可能被 drainAndDiscard 丢掉
-				m.status = "idle"
-				m.chatContent.Append(T("misc.interrupted"))
-				m.queuedInput = nil // 中止本轮 → 丢弃排队消息,不再自动续发
-				m.broadcastQueued() // 同步清空 web 待发送区
+			if m.turn != nil {
+				m.turn.Cancel()
 			}
 			m.appendChat("System", T("misc.ctrlc_again_to_quit"))
 			m.refreshViewport()
@@ -2504,7 +2364,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Esc 中断当前对话 —— 双击保护(issue #120):vim/neovim 用户常误按 Esc,
 			// 单按一次只提示、不打断;escInterruptWindow 内再按一次才真正中断。
 			// 想单按即停的用户仍可用 Ctrl+C(空输入时单按即取消生成)。
-			if m.streaming && m.streamCh != nil {
+			if m.streaming && m.turn != nil {
 				now := time.Now()
 				if m.lastEscAt.IsZero() || now.Sub(m.lastEscAt) > escInterruptWindow {
 					// 第一次(或上次已过期):只记时间 + 提示,不中断。
@@ -2515,10 +2375,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				// 窗口内第二次:真正中断。
 				m.lastEscAt = time.Time{}
-				m = m.interruptStream()
+				m.turn.Cancel()
 				// 打断后把这一轮的用户输入回填到空输入框,方便改一下重发。
-				// 用 pendingInputOriginal(原始形态、含粘贴占位符),不要用 pendingUserText
-				// (已展开的全文):190 行全文塞回 4000 上限的输入框会被截断、丢失。
+				// 使用带粘贴占位符的原稿
+				// 展开的全文可能超过输入框上限。
 				// 仅当输入框为空时回填,不覆盖用户已敲入的新内容。
 				if strings.TrimSpace(m.input.Value()) == "" && m.pendingInputOriginal != "" {
 					m.input.SetValue(m.pendingInputOriginal)
@@ -2690,7 +2550,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case agent.RetryNoticeMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// API 失败退避重试:状态行实时显示「重试 N/10」,spinner 保持转动(对标 Claude Code 的 attempt 计数,issue #147)。
@@ -2700,11 +2560,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.spinner.Tick)
 		}
 		m.retryNotice = fmt.Sprintf("重试 %d/%d · %s · %ds", msg.Attempt, msg.Max, msg.Reason, int(msg.Delay.Seconds()+0.5))
-		return m, tea.Batch(append(cmds, agent.ListenToStream(m.streamCh))...)
+		return m, tea.Batch(cmds...)
 
 	case agent.ReasoningTokenMsg:
-		// streamCh 已 nil 说明 ESC/Ctrl+C 中断过了,丢弃残留消息
-		if m.streamCh == nil {
+		// Ignore updates without an active turn.
+		if m.turn == nil {
 			return m, nil
 		}
 		// 模型在思考。默认只驱动 spinner;/thinking 打开后把 reasoning 增量暗显进 chat。
@@ -2719,10 +2579,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.chatContent.Append(string(msg))
 			m.refreshViewport()
 		}
-		return m, tea.Batch(append(cmds, agent.ListenToStream(m.streamCh))...)
+		return m, tea.Batch(cmds...)
 
 	case agent.TokenMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// 助手正式回复开始,停止 spinner,把文本写进 chat
@@ -2731,21 +2591,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeTool = ""
 		m.retryNotice = "" // 流式开始 = 重试成功,清掉提示
 		text := string(msg)
-		m.currentReply.WriteString(text)
 		if text != "" {
 			// 上一段若是 tools(刚执行完工具,模型继续说话),切回 assistant 段。
 			m.chatContent.EnsureKind(kindAssistant, "")
 			m.chatContent.Append(text)
-			// token 事件不走 Update 顶部的通用广播(ToWebEvent 不映射 TokenMsg),在这里显式发。
-			m.broadcast(web.Event{Kind: "token", Text: text})
 		}
 		m.tokens += len([]rune(text))
 		m.turnOutputChars += len([]rune(text))
 		m.refreshViewport()
-		return m, agent.ListenToStream(m.streamCh)
+		return m, nil
 
 	case agent.ToolCallStartMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		m.status = "tool"
@@ -2770,13 +2627,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.refreshViewport()
 		// review 模式:暂停流,等待用户确认。web 端也弹确认层。
-		if msg.ReviewCh != nil {
+		if m.reviewRequestID != 0 {
 			m.reviewPending = true
-			m.reviewCh = msg.ReviewCh
 			m.reviewToolName = msg.Name
 			m.reviewToolArgs = msg.Args
 			m.reviewYesNo = true // 默认 YES
-			m.broadcast(web.Event{Kind: "review_request", Name: msg.Name, Args: msg.Args})
 			return m, nil
 		}
 		// 工具执行期间继续转 spinner,等结果回来后才可能切到 content
@@ -2784,15 +2639,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.thinking = true
 			cmds = append(cmds, m.spinner.Tick)
 		}
-		return m, tea.Batch(append(cmds, agent.ListenToStream(m.streamCh))...)
+		return m, tea.Batch(cmds...)
 
 	case agent.AskUserMsg:
-		if m.streamCh == nil {
+		if m.turn == nil || m.askRequestID == 0 {
 			return m, nil
 		}
 		// 暂停流监听,弹选择框等用户勾选(同 review 的暂停-恢复骨架)。
 		m.askPending = true
-		m.askCh = msg.ResponseCh
 		m.askQuestions = msg.Questions
 		m.askQIdx = 0
 		m.askOptIdx = 0
@@ -2805,12 +2659,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.askInput = newAskInput()
 		m.status = "tool"
 		// 同步给浏览器:web 端也弹同样的选择框。
-		m.broadcast(web.Event{Kind: "ask_request", Questions: msg.Questions})
 		m.refreshViewport()
 		return m, nil
 
 	case agent.ToolCallResultMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// 结果不再原样打印长输出。失败时短提示一行;成功默默吞掉(LLM 会用结果接着干)。
@@ -2822,14 +2675,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.chatContent.Append("  ✗ " + msg.Name + " 失败: " + out + "\n")
 		}
-		m.currentReply.Reset()
 		m.refreshViewport()
 		// 工具结果后,LLM 还要继续思考(或最终回复),保持 spinner 状态
 		if !m.thinking {
 			m.thinking = true
 			cmds = append(cmds, m.spinner.Tick)
 		}
-		return m, tea.Batch(append(cmds, agent.ListenToStream(m.streamCh))...)
+		return m, tea.Batch(cmds...)
 
 	case spinner.TickMsg:
 		// spinner 自驱动:每次 tick 来都更新 frame,只要还在 thinking 就继续 Tick。
@@ -2893,30 +2745,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, dockerPullTickCmd() // 续帧
 
 	case agent.HistoryUpdateMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// system prompt 不入存储 history(每轮由 BuildSystemPrompt 现建,含最新摘要)。
-		h := msg.History
-		if len(h) > 0 && h[0].Role == "system" {
-			h = h[1:]
-		}
-		m.history = h
-		// 持久化完整 history(含 tool_calls / tool results)到 binary gob 文件,
-		// 重启时可直接反序列化恢复,无需重建。
-		if m.session != nil {
-			_ = m.session.SaveGob("history.gob", m.history)
-		}
-		return m, agent.ListenToStream(m.streamCh)
+		m.history = runner.ConversationMessages(msg.History)
+		return m, nil
 
 	case agent.CompactingMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// 活动状态行切成「压缩中…」:RunCompression 期间 agent 一个 token 也不吐,
 		// 不切的话用户看到的是普通流式 spinner 挂着不动,只当卡死了。
 		m.compactingInTurn = true
-		return m, agent.ListenToStream(m.streamCh)
+		return m, nil
 
 	case routerAssetMsg:
 		// 语义路由资产的最终状态。就绪不打扰用户(它只是个静默增强);
@@ -2934,7 +2777,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agent.OutputBudgetLowMsg:
 		// 上下文把输出预算挤没了:模型这轮很可能刚开口就停。夹取本身是静默的,
 		// 不出这一声,用户只看到"莫名其妙停下来、工具怎么调都失败"(issue #232)。
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		note := fmt.Sprintf("上下文已接近窗口上限,本轮可用输出仅剩约 %s tok —— 模型可能刚开口就停。"+
@@ -2945,7 +2788,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case agent.CompactFailedMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		m.compactingInTurn = false
@@ -2955,10 +2798,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chatContent.Open(kindSystem, "**自动压缩失败**:"+note)
 		m.refreshViewport()
 		m.broadcast(web.Event{Kind: "notice", Text: "自动压缩失败:" + note})
-		return m, agent.ListenToStream(m.streamCh)
+		return m, nil
 
 	case agent.ContextReclaimedMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// 回收把上下文压下去了但状态栏读的 lastUsage 还是回收前的大数(要等下一次请求才更新,
@@ -2977,13 +2820,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chatContent.Open(kindSystem, "**"+note+"**")
 		m.refreshViewport()
 		m.broadcast(web.Event{Kind: "notice", Text: note})
-		return m, agent.ListenToStream(m.streamCh)
+		return m, nil
 
 	case agent.CompactedMsg:
 		// 单个长 turn 内自动压缩。摘要 + 截断后的历史在同一条消息里,必须在这一个 Update 里
 		// 一起落地 —— 分两条发的时候,ESC 卡在中间会丢掉后一条,留下"摘要存了、历史没截断"的
 		// 半吊子状态,下一轮摘要和完整历史一起发出去,上下文反而更大(见 CompactedMsg 注释)。
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		m.compactingInTurn = false
@@ -2991,22 +2834,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// system prompt 不入存储 history(每轮由 BuildSystemPrompt 现建,含最新摘要)。
 		// History 为空只可能是异常情况 —— 那就只更新摘要,绝不把历史清空。
 		if len(msg.History) > 0 {
-			h := msg.History
-			if h[0].Role == "system" {
-				h = h[1:]
-			}
-			m.history = h
+			m.history = runner.ConversationMessages(msg.History)
 		}
-		// 实时压缩落地 → 影子作废(与 compressionResultMsg 同一套收尾):实时态(摘要 + 截断历史)
-		// 已经比影子更新更全。不作废的话,盘上那份影子的切点是按压缩**前**的长历史算的,冷重启时
-		// applyStaleShadow 万一没被 cut<=len(history) 守卫拦住,就会拿过期 checkpoint 去截断
-		// 已经压过的历史。代数 +1 顺带丢弃期间在飞的影子结果;档位归零,等 history 重新长起来再积累。
 		m.compactGen++
 		m.shadowDonePct = 0
+		// A TUI shadow result already in flight may have landed before this event.
 		if m.session != nil {
 			m.session.ClearShadow()
-			_ = m.session.SaveSummary(msg.Summary)
-			_ = m.session.SaveGob("history.gob", m.history)
 		}
 		// 状态栏刷新:msg.EstPromptTokens 是 agent 算好的"压缩后下一次请求有多大",用它把已经失效的
 		// 真实值(算的是被压掉的那份历史)降下来,状态栏立刻反映缩小后的上下文 —— 不降的话要等下一次
@@ -3026,18 +2860,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chatContent.Open(kindSystem, "**"+note+"**")
 		m.refreshViewport()
 		m.broadcast(web.Event{Kind: "notice", Text: note})
-		return m, agent.ListenToStream(m.streamCh)
-
-	case agent.PrefixSnapshotMsg:
-		// 持久化本轮实际发送的前缀 + 当前签名(供重启检测与缓存友好压缩)。
-		m.onPrefixSnapshot(msg)
-		if m.streamCh != nil {
-			return m, agent.ListenToStream(m.streamCh)
-		}
 		return m, nil
 
 	case agent.ModelSwitchMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		m.activeModelRole = msg.Role
@@ -3047,10 +2873,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.chatContent.Append(fmt.Sprintf("\n[已升级到 %s 模型] 原因: %s\n", msg.Role, msg.Reason))
 			m.refreshViewport()
 		}
-		return m, agent.ListenToStream(m.streamCh)
+		return m, nil
 
 	case agent.PlanCreatedMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		m.plan = &planState{items: msg.Plans, phases: msg.Phases}
@@ -3059,10 +2885,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 每次 TaskStatusMsg 自然刷新出新 checkbox。
 		// 流结束时(StreamDoneMsg)再固化一次进 chatContent 留作历史。
 		m.refreshViewport()
-		return m, agent.ListenToStream(m.streamCh)
+		return m, nil
 
 	case agent.TaskStatusMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// 只有 plan 已就位才有意义;否则可能是模型乱调,丢弃
@@ -3070,52 +2896,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.plan.apply(msg)
 			m.refreshViewport() // 触发 live overlay 重渲染,checkbox 立刻更新
 		}
-		return m, agent.ListenToStream(m.streamCh)
+		return m, nil
 
 	case agent.UsageMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// 主 agent 单次 API 用量,仅记录最新一轮(子 agent 的调用不发送 UsageMsg)。
 		m.lastUsage = &msg.Usage
-		// 持久化到 state.json,重启后立刻就有数据,Usage section 不再显示 "—"。
-		if m.session != nil {
-			m.session.SaveUsage(
-				msg.Usage.PromptTokens,
-				msg.Usage.CompletionTokens,
-				msg.Usage.PromptCacheHitTokens,
-				msg.Usage.PromptCacheMissTokens,
-			)
-		}
-		return m, agent.ListenToStream(m.streamCh)
+		return m, nil
 
 	case agent.StreamDoneMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		// 流结束时不再把 plan 固化进 chatContent —— plan 跑完后用户更关心模型的后续
 		// 总结输出,checkbox 列表留着只会和后续 token 混在一起视觉嘈杂。右栏 "X/Y done"
 		// 摘要仍在,要看完整步骤就翻 session 历史。
-		// 持久化助手最终回复。currentReply 在流式过程中累加,这里一次性落盘。
-		// 注意只存"主对话内容" —— tool_call / tool_result / reasoning 都不进 session 文件。
-		if m.session != nil {
-			// 本轮成功,才把用户消息写入 jsonl(连同 assistant 配对);total_turns 也随之 +1。
-			if m.pendingUserText != "" {
-				_ = m.session.Append("user", m.pendingUserText)
-				m.pendingUserText = ""
-			}
-			final := m.currentReply.String()
-			if strings.TrimSpace(final) != "" {
-				_ = m.session.Append("assistant", final)
-			}
-		}
 		m.status = "idle"
 		m.streaming = false
 		m.thinking = false
 		m.compactingInTurn = false // 兜底:轮内压缩的复位消息可能没送到(中断/错误)
 		m.activeTool = ""
-		m.streamCh = nil
-		m.cancelAgent = nil
+		m.turn = nil
+		m.reviewPending = false
+		m.askPending = false
 		m.turnElapsed = time.Since(m.turnStartedAt)
 		// 完成态(用时 + 工具次数)由输入框上方的活动状态行展示(statusFooterLine 空闲分支),
 		// 不再单独往 chat 里打一行,避免和底部"就绪/完成"指示重复。
@@ -3176,7 +2981,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(shadowCmd, balCmd, settleCmd)
 
 	case agent.StreamErrMsg:
-		if m.streamCh == nil {
+		if m.turn == nil {
 			return m, nil
 		}
 		m.chatContent.Append("\n[Error: " + msg.Err.Error() + "]\n\n")
@@ -3186,8 +2991,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.compactingInTurn = false // 兜底:轮内压缩的复位消息可能没送到(中断/错误)
 		m.activeTool = ""
 		m.retryNotice = "" // 重试耗尽/不可重试,落到这里报错,清掉重试提示
-		m.streamCh = nil
-		m.cancelAgent = nil
+		m.turn = nil
+		m.reviewPending = false
+		m.askPending = false
 		m.turnElapsed = time.Since(m.turnStartedAt)
 		m.refreshViewport()
 		// 出错也把排队的下一条发出去(给它一次机会):瞬时错误下能继续,持续错误下级联有界、可 Esc 终止。
@@ -3195,14 +3001,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return next, qcmd
 		}
 		return m, nil
-
-	case reviewResultMsg:
-		// 审核完成,恢复流监听继续工具循环。
-		// review 等待期间 API 连接断开时 streamCh 已被置 nil,此时应转入 idle。
-		if m.streamCh == nil {
-			return m, nil
-		}
-		return m, agent.ListenToStream(m.streamCh)
 
 	case skillSearchDoneMsg:
 		// /skill-add 阶段 2 完成:转阶段 3 列表(或回阶段 1 报错)
@@ -4266,33 +4064,6 @@ func (m *model) startManualCompaction() tea.Cmd {
 
 // === Skill 辅助 ===
 
-// buildSkillCatalog 把所有可用 skill 拼成给 LLM 看的简短目录。
-// 格式:每行 "- <name>: <description>"。空 loader / 空目录返回空串。
-//
-// 刻意不带 scope:曾用 "- <name> (<scope>): <desc>",模型(尤其小模型)会把 " (builtin)" 这类
-// scope 括号连同 name 一起抄进 LoadSkill,导致精确匹配失败、加载报错(issue #201 附带发现的
-// karpathy-guidelines 加载失败)。scope(builtin/global/workspace)对模型选 skill 没有决策价值
-// —— 它只按 description 匹配任务 —— 去掉最省事也最不易出错。scope 仍保留在给**人**看的
-// /skills 列表里(那里不会被模型抄)。
-func buildSkillCatalog(l *skill.Loader) string {
-	if l == nil {
-		return ""
-	}
-	metas := l.List()
-	if len(metas) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	for _, m := range metas {
-		desc := m.Description
-		if desc == "" {
-			desc = "(无 description)"
-		}
-		fmt.Fprintf(&sb, "- %s: %s\n", m.Name, desc)
-	}
-	return sb.String()
-}
-
 // skillsListMessage 给 /skills slash 命令的输出。
 // 列出当前两个目录里所有 skill,显示 scope / name / description / 路径。
 // 没有任何 skill 时给个友好引导。
@@ -4412,35 +4183,31 @@ func (m *model) startWorkflowTurn(rawInput, name string, args any) tea.Cmd {
 		m.appendChat("System", "加载 workflow 失败:"+err.Error())
 		return nil
 	}
+	if err := m.ensureNewConversation(); err != nil {
+		m.appendChat("System", fmt.Sprintf(T("session.new_failed"), err))
+		return nil
+	}
 
 	cmdText := strings.TrimSpace(rawInput)
 	m.appendChat("You", cmdText)
 	m.history = append(m.history, m.buildUserMessage(cmdText))
-	m.pendingUserText = cmdText
+	if m.maybeSetConvTitle(cmdText) {
+		m.broadcastSessions()
+	}
+	m.broadcast(web.Event{Kind: "user_message", Text: cmdText})
 
 	m.plan = nil
 	m.planKind = ""
 	m.status = "thinking"
 	m.streaming = true
 	m.thinking = true
-	m.currentReply.Reset()
 	m.turnStartedAt = time.Now()
 	m.turnInputChars = sumHistoryChars(m.history)
 	m.turnOutputChars = 0
 	m.turnToolCalls = 0
 	m.activeTool = ""
 
-	workspace, _ := os.Getwd()
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancelAgent = cancel
-	models := m.models
-	models.Flash.Vision = m.visionByModel[modelCapKey(models.Flash)]
-	models.Pro.Vision = m.visionByModel[modelCapKey(models.Pro)]
-
-	cmd, ch := agent.StartWorkflow(ctx, models, m.history, m.mode, workspace, m.skillCatalog, script, args)
-	m.streamCh = ch
-	m.refreshViewport()
-	return tea.Batch(m.spinner.Tick, cmd)
+	return tea.Batch(m.spinner.Tick, m.runWorkflow(cmdText, script, args))
 }
 
 // collectSelectionText 从当前显示的渲染内容里抠出选区文本,用于 mouse-release 时写入剪贴板。
