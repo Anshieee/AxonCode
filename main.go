@@ -13,6 +13,7 @@ import (
 	"axoncode/cli"
 	"axoncode/codegraph"
 	"axoncode/config"
+	"axoncode/internal/lsp"
 	"axoncode/tools"
 )
 
@@ -31,6 +32,14 @@ func main() {
 
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v" || os.Args[1] == "version") {
 		fmt.Printf("AxonCode %s (commit %s, built %s)\n", version, commit, date)
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "lsp" {
+		if len(os.Args) != 3 || os.Args[2] != "doctor" {
+			fmt.Fprintln(os.Stderr, "Usage: axoncode lsp doctor")
+			os.Exit(2)
+		}
+		lsp.Doctor(os.Stdout)
 		return
 	}
 	// 隐藏子命令:代码图谱构建子进程(由 codegraph.buildViaSubprocess re-exec 自身触发)。

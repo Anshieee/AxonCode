@@ -1,0 +1,328 @@
+package lsp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sourcegraph/jsonrpc2"
+)
+
+type object = map[string]any
+type position struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+type span struct{ Start position }
+type location struct {
+	URI                  string
+	Range                span
+	TargetURI            string
+	TargetSelectionRange span
+}
+type diagnostic struct {
+	Range    span
+	Severity int
+	Message  string
+}
+type publication struct {
+	URI         string
+	Version     *int
+	Diagnostics []diagnostic
+}
+
+type pipes struct {
+	io.ReadCloser
+	io.WriteCloser
+}
+
+func (p pipes) Close() error { return errors.Join(p.WriteCloser.Close(), p.ReadCloser.Close()) }
+
+type client struct {
+	cmd     *exec.Cmd
+	conn    *jsonrpc2.Conn
+	root    string
+	dataDir string
+	pull    bool
+	uri     string
+	version int
+	// The JSON-RPC reader publishes only for the current document.
+	mu       sync.Mutex
+	pending  string
+	expected int
+	updates  chan []diagnostic
+}
+
+func start(ctx context.Context, cmd *exec.Cmd, root, server string) (*client, error) {
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		in.Close()
+		return nil, err
+	}
+	stream := jsonrpc2.NewBufferedStream(pipes{out, in}, jsonrpc2.VSCodeObjectCodec{})
+	if err = cmd.Start(); err != nil {
+		stream.Close()
+		return nil, err
+	}
+	c := &client{cmd: cmd, root: root}
+	handler := jsonrpc2.HandlerWithError(c.handle).SuppressErrClosed()
+	c.conn = jsonrpc2.NewConn(context.Background(), stream, handler, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+	abort := context.AfterFunc(ctx, c.kill)
+	err = c.initialize(ctx, server)
+	if !abort() || err != nil {
+		c.kill()
+		c.close()
+		if err == nil {
+			err = ctx.Err()
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *client) initialize(ctx context.Context, server string) error {
+	opts := object{}
+	switch server {
+	case "gopls":
+		opts["pullDiagnostics"] = true
+	case "vscode-html-language-server":
+		opts["embeddedLanguages"] = object{"css": true, "javascript": true}
+	}
+	var result struct {
+		Capabilities struct {
+			DiagnosticProvider any
+			PositionEncoding   string
+		}
+	}
+	err := c.conn.Call(ctx, "initialize", object{
+		"processId": os.Getpid(), "rootUri": fileURI(c.root),
+		"workspaceFolders": c.folders(), "initializationOptions": opts,
+		"capabilities": object{
+			"workspace":    object{"workspaceFolders": true, "configuration": true},
+			"textDocument": object{"diagnostic": object{}, "publishDiagnostics": object{"versionSupport": true}},
+		},
+	}, &result)
+	if err != nil {
+		return err
+	}
+	if enc := result.Capabilities.PositionEncoding; enc != "" && enc != "utf-16" {
+		return fmt.Errorf("不支持位置编码 %s", enc)
+	}
+	c.pull = result.Capabilities.DiagnosticProvider != nil && result.Capabilities.DiagnosticProvider != false
+	return c.conn.Notify(ctx, "initialized", object{})
+}
+
+func (c *client) folders() []object {
+	return []object{{"uri": fileURI(c.root), "name": filepath.Base(c.root)}}
+}
+
+func (c *client) handle(_ context.Context, _ *jsonrpc2.Conn, r *jsonrpc2.Request) (any, error) {
+	switch r.Method {
+	case "workspace/configuration":
+		var cfg struct{ Items []struct{ Section string } }
+		if r.Params != nil {
+			_ = json.Unmarshal(*r.Params, &cfg)
+		}
+		settings := make([]any, len(cfg.Items))
+		for i, item := range cfg.Items {
+			switch item.Section {
+			case "css", "scss", "less":
+				settings[i] = object{"validate": true}
+			case "html":
+				settings[i] = object{"validate": object{"styles": true, "scripts": true}}
+			}
+		}
+		return settings, nil
+	case "workspace/workspaceFolders":
+		return c.folders(), nil
+	case "workspace/applyEdit":
+		return object{"applied": false}, nil
+	case "window/workDoneProgress/create", "client/registerCapability", "client/unregisterCapability", "workspace/diagnostic/refresh":
+		return nil, nil
+	case "textDocument/publishDiagnostics":
+		var p publication
+		if r.Params == nil || json.Unmarshal(*r.Params, &p) != nil {
+			return nil, nil
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.updates != nil && samePath(uriPath(p.URI), c.pending) && (p.Version == nil || *p.Version == c.expected) {
+			select {
+			case <-c.updates:
+			default:
+			}
+			c.updates <- p.Diagnostics
+		}
+		return nil, nil
+	}
+	if r.Notif {
+		return nil, nil
+	}
+	return nil, &jsonrpc2.Error{Code: jsonrpc2.CodeMethodNotFound, Message: "unsupported client method"}
+}
+
+func (c *client) disconnected() bool {
+	select {
+	case <-c.conn.DisconnectNotify():
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *client) kill() { _ = c.cmd.Process.Kill() }
+
+func (c *client) close() {
+	grace := time.Second
+	if c.dataDir != "" {
+		grace = 5 * time.Second
+	} // Eclipse flushes indexes on shutdown.
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	timer := time.AfterFunc(grace, c.kill)
+	defer timer.Stop()
+	if !c.disconnected() {
+		if c.conn.Call(ctx, "shutdown", nil, nil) == nil {
+			_ = c.conn.Notify(ctx, "exit", nil)
+		}
+	}
+	_ = c.conn.Close()
+	_ = c.cmd.Wait()
+	if c.dataDir != "" {
+		removeJDTData(c.dataDir)
+	}
+}
+
+func (c *client) query(ctx context.Context, lang, path, text string, pos position, op string) ([]Item, error) {
+	var err error
+	uri := fileURI(path)
+	doc := object{"uri": uri}
+	if c.uri != "" && c.uri != uri {
+		if err := c.conn.Notify(ctx, "textDocument/didClose", object{"textDocument": object{"uri": c.uri}}); err != nil {
+			return nil, err
+		}
+		c.uri = ""
+	}
+	c.version++
+	if op == "diagnostics" && !c.pull {
+		c.mu.Lock()
+		c.pending, c.expected, c.updates = path, c.version, make(chan []diagnostic, 1)
+		c.mu.Unlock()
+		defer func() { c.mu.Lock(); c.updates = nil; c.mu.Unlock() }()
+	}
+	if c.uri == "" {
+		err = c.conn.Notify(ctx, "textDocument/didOpen", object{"textDocument": object{
+			"uri": uri, "languageId": lang, "version": c.version, "text": text,
+		}})
+	} else {
+		err = c.conn.Notify(ctx, "textDocument/didChange", object{
+			"textDocument": object{"uri": uri, "version": c.version}, "contentChanges": []object{{"text": text}},
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.uri = uri
+	if op == "diagnostics" {
+		return c.diagnostics(ctx, path, doc)
+	}
+	params := object{"textDocument": doc, "position": pos}
+	method := "textDocument/definition"
+	if op == "refs" {
+		method = "textDocument/references"
+		params["context"] = object{"includeDeclaration": false}
+	}
+	var raw json.RawMessage
+	if err = c.conn.Call(ctx, method, params, &raw); err != nil {
+		return nil, err
+	}
+	return locations(c.root, raw)
+}
+
+func locations(root string, raw json.RawMessage) ([]Item, error) {
+	var locs []location
+	if len(raw) > 0 && raw[0] == '{' {
+		locs = make([]location, 1)
+		if err := json.Unmarshal(raw, &locs[0]); err != nil {
+			return nil, err
+		}
+	} else if err := json.Unmarshal(raw, &locs); err != nil {
+		return nil, err
+	}
+	var items []Item
+	for _, loc := range locs {
+		if loc.TargetURI != "" {
+			loc.URI, loc.Range = loc.TargetURI, loc.TargetSelectionRange
+		}
+		path := uriPath(loc.URI)
+		if path == "" {
+			continue
+		}
+		items = append(items, item(root, path, loc.Range.Start))
+	}
+	return items, nil
+}
+
+func item(root, path string, pos position) Item {
+	if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
+		path = rel
+	}
+	return Item{Path: filepath.ToSlash(path), Line: pos.Line + 1, Column: pos.Character + 1}
+}
+
+func (c *client) diagnostics(ctx context.Context, path string, doc object) ([]Item, error) {
+	var ds []diagnostic
+	if c.pull {
+		var result struct{ Items []diagnostic }
+		if err := c.conn.Call(ctx, "textDocument/diagnostic", object{"textDocument": doc}, &result); err != nil {
+			return nil, err
+		}
+		ds = result.Items
+	} else {
+		// Push servers may publish syntax errors first and type errors later.
+		waitForFirst := 5 * time.Second
+		if c.dataDir != "" || strings.EqualFold(filepath.Ext(path), ".cs") {
+			waitForFirst = 30 * time.Second
+		}
+		timer := time.NewTimer(waitForFirst)
+		defer timer.Stop()
+		received := false
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-c.conn.DisconnectNotify():
+				return nil, jsonrpc2.ErrClosed
+			case ds = <-c.updates:
+				received = true
+				timer.Reset(250 * time.Millisecond)
+			case <-timer.C:
+				if !received {
+					return nil, errors.New("语言服务器未返回当前文件的诊断，请稍后重试")
+				}
+				break wait
+			}
+		}
+	}
+	items := make([]Item, 0, len(ds))
+	for _, d := range ds {
+		it := item(c.root, path, d.Range.Start)
+		it.Severity, it.Message = d.Severity, strings.TrimSpace(d.Message)
+		items = append(items, it)
+	}
+	return items, nil
+}

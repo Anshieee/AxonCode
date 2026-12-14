@@ -150,6 +150,14 @@ Use `/mcp-add`, `/mcp-list`, and `/mcp-delete` to manage MCP servers. Place Skil
 
 The code graph queries definitions, references, callers, callees, implementations, and impact. Besides Go, it supports TypeScript, JavaScript, Python, Java, Rust, C, C++, C#, and other languages. Indexing runs in the background and updates on demand after changes.
 
+**Optional LSP support.** Put `gopls`, `typescript-language-server` (with TypeScript), `pyright-langserver`, `rust-analyzer`, `clangd`, `jdtls` (Java), `csharp-ls` (C#), `intelephense` (PHP), `vscode-html-language-server` or `vscode-css-language-server` (CSS, SCSS, Less) on your PATH. Use trusted projects only, since servers may invoke build tools. Docker mode disables host LSP.
+
+No editor or language server is required for the built-in graph. Run `axoncode lsp doctor` to check executable discovery without an API key or launching servers. To override PATH, set the variable printed for a server (e.g. `AXONCODE_LSP_CSHARP_LS`) to its absolute executable path. Java checks `AXONCODE_LSP_JDTLS`, then `JDTLS_HOME/bin/jdtls`, then PATH. Configure a compatible JDK via `JAVA_HOME`. For Java and C#, start with an explicit diagnostics request to allow time for indexing. HTML and stylesheet queries require a file path and, for navigation, a source position. HTML checks focus on embedded styles and scripts.
+
+In `CodeGraph`, name-only queries use the graph. For precise `def` or `refs`, supply `path` and `name` to resolve a unique definition, or specify `path`, `line` and either `name` or `column` at a use site. Lines and UTF-16 columns start at 1. Named queries indicate when they fall back to graph results. Use `diagnostics` with `path` to check one file.
+
+Servers start on the first semantic query. Agent writes and edits then report up to eight errors or warnings when available within three seconds. Set `AXONCODE_LSP=on` to start checks on the first edit, or `AXONCODE_LSP=off` to disable LSP.
+
 OCR uses PaddleOCR to extract text from images. It downloads models and dictionaries on first use and can then work offline; ONNX Runtime may also be downloaded on demand. OCR extracts text and does not provide full multimodal visual understanding.
 
 ## Data storage

@@ -170,6 +170,37 @@ Workflow 使用 JavaScript 编排，可放在 `.axoncode/workflows/`。通过 `/
 
 代码图谱提供符号定义、引用、调用方、被调用方、接口实现及影响范围等查询。除 Go 外，还支持 TypeScript、JavaScript、Python、Java、Rust、C、C++、C# 等语言。索引在后台构建，文件变更后按需更新。
 
+**可选的 LSP 语义查询**。AxonCode 的发行包不捆绑语言服务器，也不依赖任何编辑器。没有安装语言服务器时，内置代码图谱仍可独立运行。只需为自己使用的语言安装对应服务器。语言服务器可能运行项目的构建工具，请仅在可信项目中启用。Docker 模式禁用宿主机 LSP。
+
+运行 `axoncode lsp doctor` 查看每种语言对应的命令、发现路径和配置变量。检查无需 API Key，不启动服务，不验证运行时和项目依赖。默认查找 `PATH`。也可设置 `AXONCODE_LSP_<命令名>` 指定可执行文件的绝对路径（命令名转大写，连字符改为下划线）。例如 `AXONCODE_LSP_CSHARP_LS` 和 `AXONCODE_LSP_JDTLS`。显式路径无效时会报错。
+
+| 语言 | 服务器命令 |
+| --- | --- |
+| Go | `gopls` |
+| TypeScript / JavaScript | `typescript-language-server`（另需 TypeScript） |
+| Python | `pyright-langserver` |
+| Rust | `rust-analyzer` |
+| C / C++ | `clangd` |
+| Java | `jdtls`（Eclipse JDT LS） |
+| C# | `csharp-ls`（需兼容的 .NET SDK） |
+| PHP / PHTML | `intelephense` |
+| HTML / HTM | `vscode-html-language-server` |
+| CSS / SCSS / Less | `vscode-css-language-server` |
+
+Java 的查找顺序为 `AXONCODE_LSP_JDTLS`、`JDTLS_HOME` 下的 `bin/jdtls`、`PATH`。请按 JDT LS 发行版要求配置 JDK（`JAVA_HOME`）。每个 Java 服务使用独立的临时索引。Java 和 C# 冷启动较慢，建议先显式查询 `diagnostics`。HTML 和样式文件使用 `vscode-langservers-extracted` 提供的服务器，直接按文件诊断或按行列查询，不依赖图谱索引。HTML 诊断主要针对内嵌样式和脚本。定义、引用等能力取决于各服务器。
+
+Agent 通过同一个 `CodeGraph` 工具查询。只给名称时沿用图谱；给出文件时可先由图谱定位唯一定义，再由 LSP 区分同名符号。也可以直接指定使用位置。
+
+```json
+{"op":"refs","name":"Manager.Close","path":"internal/lsp/manager.go"}
+{"op":"def","path":"main.go","line":42,"name":"Open"}
+{"op":"diagnostics","path":"main.go"}
+```
+
+行号从 1 开始。同一行有多个同名符号时，用从 1 开始的 UTF-16 列号 `column` 指定位置。LSP 不可用时，带名称的 `def` / `refs` 会注明回退到全局图谱；诊断不可用时返回原因。诊断仅针对指定文件，不能替代构建和测试。
+
+默认首次语义查询后复用该语言服务器，Agent 的 `Write` / `Update` 成功后会尝试附带最多 8 条错误或警告。设 `AXONCODE_LSP=on` 可从首次编辑开始自动检查，设 `AXONCODE_LSP=off` 可完全关闭。自动检查有 3 秒预算，未附带诊断不代表没有错误。
+
 OCR 使用 PaddleOCR 识别图片中的文字。首次使用时下载模型和字典，之后可离线识别；ONNX Runtime 也可能按需下载。OCR 提取的是文字，不能替代完整的多模态视觉理解。
 
 ## 数据存储
