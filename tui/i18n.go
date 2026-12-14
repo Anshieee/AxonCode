@@ -277,9 +277,17 @@ var translations = map[string]map[Lang]string{
 		LangZH: "↩ 已切换到对话:%s",
 		LangEN: "↩ Switched to conversation: %s",
 	},
+	"compact.save_failed": {
+		LangZH: "保存摘要失败，已保留原始历史。%s",
+		LangEN: "Could not save the summary. Original history retained. %s",
+	},
+	"compact.busy": {
+		LangZH: "请等当前回复结束后再压缩会话。",
+		LangEN: "Wait for the current reply to finish before compacting.",
+	},
 	"session.streaming": {
-		LangZH: "正在生成中,先按 Esc 停止再切换/新建对话",
-		LangEN: "Still streaming — press Esc to stop before switching/new conversation",
+		LangZH: "请等当前回复或压缩结束后再操作会话。",
+		LangEN: "Wait for the current reply or compaction to finish before changing conversations.",
 	},
 	"session.rename.usage": {
 		LangZH: "用法:/session-rename <新标题>",

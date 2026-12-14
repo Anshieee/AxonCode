@@ -18,6 +18,7 @@ type turnStore struct {
 	prefixSignature string
 	reply           strings.Builder
 	err             error
+	summaryErr      error
 }
 
 func newTurnStore(req Request) *turnStore {
@@ -44,10 +45,11 @@ func (s *turnStore) apply(event agent.Event) {
 		if len(msg.History) > 0 {
 			s.history = ConversationMessages(msg.History)
 		}
-		s.saveHistory()
-		s.session.ClearShadow()
-		if err := s.session.SaveSummary(msg.Summary); err != nil && s.err == nil {
-			s.err = err
+		// A truncated history is only usable together with its summary.
+		s.summaryErr = s.session.SaveSummary(msg.Summary)
+		if s.summaryErr == nil {
+			s.saveHistory()
+			s.session.ClearShadow()
 		}
 	case agent.PrefixSnapshotMsg:
 		s.session.SavePrefixSnapshot(s.prefixSignature, msg.Model, msg.SystemPrompt, msg.ToolSpecsJSON)
@@ -58,12 +60,17 @@ func (s *turnStore) apply(event agent.Event) {
 }
 
 func (s *turnStore) saveHistory() {
-	s.err = s.session.SaveGob(historyFile, s.history)
+	if s.summaryErr == nil {
+		s.err = s.session.SaveGob(historyFile, s.history)
+	}
 }
 
 func (s *turnStore) finish() error {
 	if s.session == nil {
 		return nil
+	}
+	if s.summaryErr != nil {
+		return fmt.Errorf("save summary: %w", s.summaryErr)
 	}
 	if s.err != nil {
 		return fmt.Errorf("save conversation: %w", s.err)

@@ -103,14 +103,18 @@ const (
 	shadowFile     = "shadow" // 影子热压 checkpoint 文本(切点存 state.json 的 ShadowCut)
 )
 
-// writeRaw 原子写一个对话级裸文件(write-then-rename)到 convDir。失败静默。
-func (m *Manager) writeRaw(name, content string) {
+// writeRaw 原子写一个对话级裸文件(write-then-rename)到 convDir。
+func (m *Manager) writeRaw(name, content string) error {
 	path := filepath.Join(m.convDir, name)
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
-		return
+		return err
 	}
-	_ = os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // readRaw 读一个对话级裸文件(convDir),不存在返回空串。
@@ -243,8 +247,7 @@ func randomToken() string {
 
 // SaveSummary 保存压缩摘要到裸文件。
 func (m *Manager) SaveSummary(text string) error {
-	m.writeRaw(summaryFile, text)
-	return nil
+	return m.writeRaw(summaryFile, text)
 }
 
 // SaveShadow 保存影子热压结果:checkpoint 文本进裸文件,切点进 state.json。

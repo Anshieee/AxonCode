@@ -1034,14 +1034,32 @@ func (m *model) applyStaleShadow() {
 	if cp == "" || cp == m.summary || cut <= 0 || cut > len(m.history) {
 		return
 	}
+	if err := m.session.SaveSummary(cp); err != nil {
+		m.reportSummaryError(err)
+		return
+	}
 	m.summary = cp
 	m.history = agent.CutHistory(m.history, cut) // 影子切点同样可能落在轮内,按需补回任务原文
-	_ = m.session.SaveSummary(cp)
 	_ = m.session.SaveGob("history.gob", m.history)
 	m.session.ClearShadow()
 }
 
+func (m *model) reportSummaryError(err error) {
+	note := fmt.Sprintf(T("compact.save_failed"), err)
+	m.appendChat("System", note)
+	m.broadcast(web.Event{Kind: "notice", Text: note})
+}
+
 func (m model) submitUserInput(input string) (model, tea.Cmd) {
+	// 排队时保留原文。轮到它发送时再展开占位符，避免改动当前回合的草稿。
+	if m.streaming || m.compactingFG {
+		if strings.TrimSpace(input) != "" {
+			m.queuedInput = append(m.queuedInput, input)
+			m.broadcastQueued()
+			m.refreshViewport()
+		}
+		return m, nil
+	}
 	// 暂存「原始输入」(含长文本粘贴占位符、未展开):专供打断后回填输入框,
 	// 必须保持占位符形态 —— 否则 190 行全文塞回 4000 上限的输入框会被截断、丢失。
 	m.pendingInputOriginal = input
@@ -1060,19 +1078,6 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 	// 否则删了占位符图却照发、非视觉模型还会反复 OCR(issue #146 的「删不掉」)。
 	m.attachedImagePaths = reconcileAttachedImages(input, m.attachedImagePaths)
 	if input == "" && len(m.attachedImagePaths) == 0 {
-		return m, nil
-	}
-	// 流式中 / 压缩前台期间再提交(主要是 web 端在生成时点发送)→ 排队而非丢弃,本轮(或压缩)
-	// 结束后由 popQueuedInput 自动发出,与终端 Enter 完全一致:不开新 stream(杜绝并发两个 stream /
-	// 与压缩截断 history 的竞态)、不丢字。终端 Enter 已在键处理处排队;这里兜 web 等其它入口
-	// (issue #161:web 生成中发送直接消失)。排队原文含斜杠命令时,popQueuedInput 回灌本函数时
-	// streaming 已置 false,会照常走下面的斜杠解析——与终端排队原文再解析的行为一致。
-	if m.streaming || m.compactingFG {
-		// 排「原始输入」(占位符),不是已展开的全文——否则排队再回灌本函数时
-		// pendingInputOriginal 会拿到展开态,打断回填输入框又会塞爆被截断。
-		m.queuedInput = append(m.queuedInput, m.pendingInputOriginal)
-		m.broadcastQueued()
-		m.refreshViewport()
 		return m, nil
 	}
 	// 斜杠命令(带参数,如 /model flash):首 token 精确命中已知命令名 → 转发完整输入。
@@ -1230,7 +1235,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case webSwitchSessionMsg:
 		// 浏览器点会话列表:切到该 id;流式中拒绝(同终端)。
-		if !m.streaming && m.session != nil {
+		if !m.streaming && !m.compacting && m.session != nil {
 			if err := m.session.SwitchConversation(msg.id); err == nil {
 				m.loadCurrentConversation()
 			}
@@ -1248,7 +1253,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 删会话:流式中拒绝。删的是当前会话则删后切回默认并重载。
 		// 失败必须回传提示(issue #141):默认会话(rootDir 老会话)不可删,
 		// 此前 web 路径静默吞掉错误 → 用户点删除无反应、无报错,以为"删不掉"。
-		if m.streaming {
+		if m.streaming || m.compacting {
 			m.broadcast(web.Event{Kind: "notice", Text: T("session.streaming")})
 		} else if m.session != nil {
 			wasCurrent := m.session.CurrentConversation() == msg.id
@@ -3094,6 +3099,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// 摘要进 m.summary(每轮注入 system prompt 尾部),不再作为 history 消息;
 		// history 只截断保留尾部。
+		if m.session != nil {
+			if err := m.session.SaveSummary(msg.summary); err != nil {
+				m.reportSummaryError(err)
+				if next, cmd, ok := m.popQueuedInput(); ok {
+					return next, cmd
+				}
+				return m, nil
+			}
+		}
 		m.summary = msg.summary
 		// 压缩点重建系统提示词(缓存本就会 miss),顺势刷新 AGENTS.md 快照:会话中途写入的偏好在此生效。
 		agent.RefreshPreferences(m.workspace)
@@ -3109,14 +3123,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.history = append(lockPair, m.history...)
 		}
 
-		_ = m.session.SaveSummary(msg.summary)
 		// 实时压缩落地:实时态(summary + 截断 history)已是更新更全的 checkpoint+tail,影子作废。
 		// 清掉影子、代数 +1(丢弃期间在飞的过期影子结果)、影子档位归零(history 重新长起再积累)。
 		m.compactGen++
 		m.shadowDonePct = 0
-		m.session.ClearShadow()
 		// 压缩后 history 已截断,写回 gob 保持下轮启动一致性
 		if m.session != nil {
+			m.session.ClearShadow()
 			_ = m.session.SaveGob("history.gob", m.history)
 		}
 
@@ -3544,7 +3557,7 @@ func (m *model) handleSlashCommand(input string) tea.Cmd {
 //   - 流式进行中拒绝(先 Esc 停)——否则会和正在写 history 的流竞争。
 //   - jsonl 是 append-only 的检索/兜底通道,不回写;权威恢复源 history.gob 已更新即可。
 func (m *model) undoLastTurn() {
-	if m.streaming {
+	if m.streaming || m.compacting {
 		m.appendChat("System", T("undo.streaming"))
 		return
 	}
@@ -3637,7 +3650,7 @@ func (m *model) handleSessionRenameCommand(input string) tea.Cmd {
 
 // handleSessionDeleteCommand 处理 /session-delete:弹出会话列表,选中后删除(而非直接删当前)。
 func (m *model) handleSessionDeleteCommand() tea.Cmd {
-	if m.streaming {
+	if m.streaming || m.compacting {
 		m.appendChat("System", T("session.streaming"))
 		return nil
 	}
@@ -3649,7 +3662,7 @@ func (m *model) handleSessionDeleteCommand() tea.Cmd {
 // submitSessionDelete 删除弹窗里选中的会话(默认会话不可删;删的是当前会话则切回默认并重载)。
 func (m *model) submitSessionDelete() {
 	defer func() { m.showSessionList = false; m.sessionListDelete = false; m.input.Focus() }()
-	if m.streaming {
+	if m.streaming || m.compacting {
 		m.appendChat("System", T("session.streaming"))
 		return
 	}
@@ -4047,6 +4060,12 @@ func compactDoneNote(auto bool, turns int) string {
 // 区别只在于不看 token 阈值——用户敲了就压。压不动(历史太小)由 RunCompression 返回 err,
 // 经 manual 标记在结果处理处反馈给用户。
 func (m *model) startManualCompaction() tea.Cmd {
+	if m.streaming {
+		note := T("compact.busy")
+		m.appendChat("System", note)
+		m.broadcast(web.Event{Kind: "notice", Text: note})
+		return nil
+	}
 	if m.session == nil || m.pendingNewConv || m.models.Pro.Model == "" {
 		m.appendChat("System", "无可用会话或 Pro 模型,无法压缩")
 		return nil

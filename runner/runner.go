@@ -159,6 +159,14 @@ func (r *Runner) run(t *Turn, store *turnStore, source <-chan agent.Event) {
 			if answer, ok := r.await(t, msg, false); ok {
 				reply <- answer.answer
 			}
+		case agent.CompactedMsg:
+			// A failed checkpoint must not replace the frontend's recoverable history.
+			store.apply(msg)
+			if store.summaryErr != nil {
+				t.cancel()
+				continue
+			}
+			r.publish(t, Event{Message: msg})
 		default:
 			if r.publish(t, Event{Message: msg}) {
 				store.apply(msg)
@@ -166,7 +174,9 @@ func (r *Runner) run(t *Turn, store *turnStore, source <-chan agent.Event) {
 		}
 	}
 
-	if err := t.ctx.Err(); err != nil {
+	if store.summaryErr != nil {
+		terminal = agent.StreamErrMsg{Err: store.summaryErr}
+	} else if err := t.ctx.Err(); err != nil {
 		terminal = agent.StreamErrMsg{Err: err}
 	} else if terminal == nil {
 		terminal = agent.StreamErrMsg{Err: errors.New("agent stream ended without a result")}

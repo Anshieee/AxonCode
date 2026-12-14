@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,6 +17,46 @@ import (
 	"axoncode/session"
 	"axoncode/workflow"
 )
+
+func TestFailedSummaryPreservesRecoverableHistory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	sess, err := session.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := []agent.ChatMessage{{Role: "user", Content: "original"}}
+	if err := sess.SaveGob(historyFile, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(sess.RootDir(), "summary"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	after := []agent.ChatMessage{{Role: "user", Content: "tail"}}
+	source := make(chan agent.Event, 3)
+	source <- agent.CompactedMsg{Summary: "checkpoint", History: after}
+	source <- agent.HistoryUpdateMsg{History: after}
+	source <- agent.StreamDoneMsg{}
+	close(source)
+	r := New(Options{})
+	turn, err := r.start(t.Context(), Request{Session: sess, History: before},
+		func(context.Context) <-chan agent.Event { return source })
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := <-turn.Events()
+	failure, ok := first.Message.(agent.StreamErrMsg)
+	if !ok || failure.Err == nil || errors.Is(failure.Err, context.Canceled) {
+		t.Fatalf("expected storage error before any history update, got %#v", first)
+	}
+	if _, open := <-turn.Events(); open {
+		t.Fatal("unexpected event after storage error")
+	}
+	if history, fallback := LoadHistory(sess); fallback || !reflect.DeepEqual(history, before) {
+		t.Fatalf("lost original history: %#v", history)
+	}
+}
 
 func TestWorkflowUsesTheSameTurnAndStorage(t *testing.T) {
 	home := t.TempDir()

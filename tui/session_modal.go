@@ -37,7 +37,7 @@ func (m *model) openSessionListModal() {
 // submitSessionSwitch 切到列表里选中的对话。流式中拒绝;已是当前对话则不动。
 func (m *model) submitSessionSwitch() {
 	defer func() { m.showSessionList = false; m.input.Focus() }()
-	if m.streaming {
+	if m.streaming || m.compacting {
 		m.appendChat("System", T("session.streaming"))
 		return
 	}
@@ -62,7 +62,7 @@ func (m *model) submitSessionSwitch() {
 
 // startNewConversation 新建一条空对话并切过去(/new)。流式中拒绝。
 func (m *model) startNewConversation() {
-	if m.streaming {
+	if m.streaming || m.compacting {
 		m.appendChat("System", T("session.streaming"))
 		return
 	}
