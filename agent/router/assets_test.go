@@ -9,9 +9,36 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func TestEnsureAssetsNotifiesLateSubscribers(t *testing.T) {
+	previous := ensureOnce
+	t.Cleanup(func() { ensureOnce = previous })
+	var loads atomic.Int32
+	ensureOnce = sync.OnceValues(func() (Status, string) {
+		loads.Add(1)
+		return StatusReady, "loaded"
+	})
+	for range 2 {
+		done := make(chan bool, 1)
+		EnsureAssetsAsync(func(s Status, msg string) { done <- s == StatusReady && msg == "loaded" })
+		select {
+		case ok := <-done:
+			if !ok {
+				t.Fatal("wrong initialization result")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing initialization callback")
+		}
+	}
+	if loads.Load() != 1 {
+		t.Fatal("assets loaded more than once")
+	}
+}
 
 func TestFetchAssetRejectsSameSizeTampering(t *testing.T) {
 	const content = "trusted"

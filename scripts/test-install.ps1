@@ -29,6 +29,19 @@ $manifest = "$hash  $asset"
 & $install
 $dir = Join-Path $env:USERPROFILE 'Programs\axoncode'
 if ($global:testPath -ne "C:\existing;$dir" -or (Get-Command axoncode).Source -ne "$dir\axoncode.exe") { throw 'PATH failure' }
+# Deny rename until the installer's first retry, without relying on timing.
+$lock = [IO.File]::OpenRead("$dir\axoncode.exe")
+try {
+    function Start-Sleep([int]$Milliseconds) {
+        $lock.Dispose()
+        Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+    }
+    & $install
+    if ($lock.CanRead -or !(Test-Path "$dir\axoncode.exe.bak")) { throw 'locked upgrade not exercised' }
+} finally {
+    $lock.Dispose()
+    Remove-Item Function:\Start-Sleep
+}
 Remove-Item -LiteralPath "$dir\axoncode.exe.path-added"
 foreach ($manifest in @("$hash  $asset.extra", ("0"*64+"  $asset"), "$hash  $asset`n$hash  $asset")) {
     try { & $install; throw "accepted invalid checksum" }

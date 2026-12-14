@@ -124,21 +124,19 @@ func verifyAsset(path string, size int64, digest string) error {
 	return nil
 }
 
-var ensureOnce sync.Once
+var ensureOnce = sync.OnceValues(ensureAssets)
 
 // EnsureAssetsAsync 在后台补齐资产,立即返回。已就绪则直接加载嵌入器。
-// 每个进程只跑一次(sync.Once):路由每轮都会问"好了没",不能每次都触发一轮下载。
+// 每个进程只加载一次，每个调用者都能收到相同的最终结果。
 //
 // onDone 在最终状态确定后回调(就绪 / 失败),供 UI 提示;可以为 nil。
 func EnsureAssetsAsync(onDone func(Status, string)) {
-	ensureOnce.Do(func() {
-		go func() {
-			s, msg := ensureAssets()
-			if onDone != nil {
-				onDone(s, msg)
-			}
-		}()
-	})
+	go func() {
+		s, msg := ensureOnce()
+		if onDone != nil {
+			onDone(s, msg)
+		}
+	}()
 }
 
 // fetchAsset only publishes files that match the pinned digest.

@@ -101,19 +101,37 @@ $BinPath = Join-Path $BinDir $BinName
 # ---------------------------------------------------------------------------
 # Step 2: 工具检查 + 从源码分支
 # ---------------------------------------------------------------------------
+# Windows may briefly keep a handle open after a process exits or a file is copied.
+function Move-AxonBinary([string]$From, [string]$To) {
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            [IO.File]::Move($From, $To)
+            return
+        } catch {
+            $code = $_.Exception.GetBaseException().HResult -band 0xffff
+            if ($code -notin 5, 32, 33 -or $attempt -ge 12) { throw }
+            Start-Sleep -Milliseconds ([Math]::Min(500, 50 * ($attempt + 1)))
+        }
+    }
+}
+
 function Install-AxonBinary([string]$File) {
+    # Probe the extracted copy, never the file we are about to rename.
+    $reported = & $File --version
+    if ($LASTEXITCODE -ne 0 -or $reported -notlike 'AxonCode *') { throw "Invalid AxonCode executable" }
     $staged = Join-Path $BinDir ("axon-" + [guid]::NewGuid() + ".exe")
     $backup = "$BinPath.bak"
     try {
         Copy-Item -LiteralPath $File -Destination $staged
-        $reported = & $staged --version
-        if ($LASTEXITCODE -ne 0 -or $reported -notlike 'AxonCode *') { throw "Invalid AxonCode executable" }
         $previous = Test-Path -LiteralPath $BinPath
-        if ($previous) { Move-Item -LiteralPath $BinPath -Destination $backup -Force }
+        if ($previous) {
+            [IO.File]::Delete($backup)
+            Move-AxonBinary $BinPath $backup
+        }
         try {
-            Move-Item -LiteralPath $staged -Destination $BinPath
+            Move-AxonBinary $staged $BinPath
         } catch {
-            if ($previous) { Move-Item -LiteralPath $backup -Destination $BinPath }
+            if ($previous) { Move-AxonBinary $backup $BinPath }
             throw
         }
     } finally {
