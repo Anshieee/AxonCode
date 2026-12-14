@@ -88,23 +88,6 @@ func TestCompactedMsg_SummaryAndHistoryLandTogether(t *testing.T) {
 
 // 轮内压缩落地后影子必须作废(与会话级压缩同一套收尾):影子的切点是按压缩**前**的长历史算的,
 // 留着可能在冷重启时拿过期 checkpoint 去截断已经压过的历史。
-func TestCompactedMsg_InvalidatesShadow(t *testing.T) {
-	m := compactedTestModel(nil)
-	m.compactGen = 3
-	m.shadowDonePct = 45
-
-	got := mustModel(m.Update(agent.CompactedMsg{
-		Summary: "摘要", Turns: 1,
-		History: []agent.ChatMessage{{Role: "user", Content: "新任务"}},
-	}))
-	if got.compactGen != 4 {
-		t.Errorf("代数应 +1(丢弃期间在飞的影子结果), got %d", got.compactGen)
-	}
-	if got.shadowDonePct != 0 {
-		t.Errorf("影子档位应归零, got %d", got.shadowDonePct)
-	}
-}
-
 // reclaim 落地要和自动压缩一样有反馈:留痕迹 + 刷状态栏。长任务(轮数≤2、压缩不触发)里
 // reclaim 是唯一在减负的一层,它此前完全静默,用户看到百分比不动就以为没压成功(issue #201)。
 func TestContextReclaimedMsg_LeavesTraceAndRefreshesUsage(t *testing.T) {

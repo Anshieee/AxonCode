@@ -8,6 +8,7 @@ import (
 
 	"axoncode/agent"
 	"axoncode/agent/router"
+	"axoncode/app"
 	"axoncode/config"
 
 	tea "charm.land/bubbletea/v2"
@@ -58,67 +59,6 @@ func builtinPatterns() config.RouterPatterns {
 	return config.RouterPatterns{Pro: router.DefaultProPatterns(), Flash: router.DefaultFlashPatterns()}
 }
 
-// loadRouterPatterns 启动时准备好 ~/.axoncode/router.yaml 并注入 router。
-//
-// 没有文件就先把两组内置表整份写出来 —— 用户手上得有一份能直接编辑的起点,
-// 而不是先摸清 YAML 结构、或先跑一次 /router-add-pro 才把文件催生出来。
-// 某一组没改过的话,内置表升级时那一组会自动同步(靠指纹,见 config 包注释)。
-//
-// 之后的每次路由都会按需重载这个文件(见 router.reloadUserPatterns),
-// 所以用编辑器改完不需要重启。
-//
-// 解析失败不静默:用户改坏了 yaml 却以为生效了,比直接报错更难查。
-func (m *model) loadRouterPatterns() {
-	res, err := config.EnsureRouterFile(builtinPatterns())
-	if err != nil {
-		m.appendChat("System", fmt.Sprintf("**router.yaml 准备失败**,本次用内置默认:%v", err))
-		return
-	}
-	// 只在真覆盖了用户文件时说一声。首次生成不吭声 —— 那是每个新用户都会经历的
-	// 静默初始化,报一句只会变成噪音。
-	var synced []string
-	if res.RefreshedPro {
-		synced = append(synced, "升级 pro")
-	}
-	if res.RefreshedFlash {
-		synced = append(synced, "维持 flash")
-	}
-	if len(synced) > 0 {
-		m.appendChat("System", fmt.Sprintf("路由样板句已同步到新版内置默认:%s(检测到你未修改过这些组)",
-			strings.Join(synced, "、")))
-	}
-
-	cur, err := config.LoadRouterPatterns()
-	if err != nil {
-		m.appendChat("System", fmt.Sprintf("**router.yaml 读取失败**,本次用内置默认:%v", err))
-		return
-	}
-	router.SetUserPatterns(cur.Pro, cur.Flash)
-}
-
-// startSemanticRouter 在后台补齐语义模型并在就绪后接上。**不阻塞启动**。
-//
-// 模型就绪前(以及下载失败时)不做入口路由,起手一律 flash —— 兜底是模型自己手里的
-// SwitchModel 工具,执行中发现任务比预期复杂可以自行升到 pro(见 agent.RouteEntry)。
-func (m *model) startSemanticRouter() tea.Cmd {
-	return func() tea.Msg {
-		done := make(chan routerAssetMsg, 1)
-		router.EnsureAssetsAsync(func(s router.Status, errMsg string) {
-			if s == router.StatusReady {
-				agent.SetSemanticAssist(router.LooksComplex)
-			}
-			done <- routerAssetMsg{status: s, err: errMsg}
-		})
-		return <-done
-	}
-}
-
-// routerAssetMsg 是语义模型资产就绪 / 失败的通知。
-type routerAssetMsg struct {
-	status router.Status
-	err    string
-}
-
 // routerArg 从 "/router-add-pro 把模块拆开" 这类原文里取出参数,保留大小写。
 func routerArg(input string) string {
 	s := strings.TrimSpace(input)
@@ -130,12 +70,12 @@ func routerArg(input string) string {
 
 // applyRouterPatterns 落盘 + 重新注入,并给用户一条回执。
 func (m *model) applyRouterPatterns(cur config.RouterPatterns, note string) {
-	if err := config.SaveRouterPatterns(cur, builtinPatterns()); err != nil {
+	if err := app.SaveRouterPatterns(cur, builtinPatterns()); err != nil {
 		m.appendChat("System", fmt.Sprintf("保存失败:%v", err))
 		m.refreshViewport()
 		return
 	}
-	router.SetUserPatterns(cur.Pro, cur.Flash)
+
 	m.appendChat("System", note)
 	m.refreshViewport()
 }

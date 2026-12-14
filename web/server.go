@@ -32,10 +32,9 @@ type Server struct {
 	OnInterrupt func() // 浏览器点"停止":中断当前执行(等价终端 Esc)
 
 	// OnListFiles 返回工作区文件相对路径列表,供前端 @ 文件选择器使用。由调用方注入
-	// (web 包不能依赖 tui —— tui 已依赖 web,会成环;遍历逻辑在 tui 侧,经回调注入)。
 	OnListFiles func() []string
 
-	// 控制类回调:浏览器点按钮 → 注入回 TUI(同样经 program.Send,走相同 Update 逻辑)。
+	// 控制操作由 Bind 连接到应用服务。
 	OnNewSession     func()                 // 新建会话(/new)
 	OnSwitchSession  func(id string)        // 切换会话(/sessions 点击)
 	OnRenameSession  func(id, title string) // 重命名会话
@@ -58,7 +57,7 @@ func NewServer(hub *Hub) *Server {
 }
 
 // SetToken 用一个固定令牌覆盖随机令牌(空串忽略)。须在 Listen 前调用,返回的 URL 才带该令牌。
-// 给 tui/run.go 注入 session 级固定 token 用,保证同一 workspace 的访问 URL 跨重启稳定。
+// 给启动入口 注入 session 级固定 token 用,保证同一 workspace 的访问 URL 跨重启稳定。
 func (s *Server) SetToken(t string) {
 	if t != "" {
 		s.token = t

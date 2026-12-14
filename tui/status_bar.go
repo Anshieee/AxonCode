@@ -93,8 +93,8 @@ func (m model) statusBarPrimaryRow(width int) string {
 
 	// 工作区与会话 ID
 	sidSeg := ""
-	if m.session != nil && len(m.session.SessionID()) >= 8 {
-		sidSeg = lipgloss.NewStyle().Foreground(subtleColor).Render(" (" + m.session.SessionID()[:8] + ")")
+	if len(m.sessionID) >= 8 {
+		sidSeg = lipgloss.NewStyle().Foreground(subtleColor).Render(" (" + m.sessionID[:8] + ")")
 	}
 
 	// 尝试用最完整的右侧指标，为左侧工作区路径动态分配剩余列宽。

@@ -1,11 +1,11 @@
 package tui
 
 import (
-	"errors"
 	"strings"
 	"testing"
 
 	"axoncode/agent"
+	"axoncode/app"
 )
 
 // B:手动 /compact 压不动(轮数不足)时,若 reclaim 兜底回收了工具输出,
@@ -24,13 +24,7 @@ func TestCompressionResult_ReclaimFallback(t *testing.T) {
 		{Role: "user", Content: "任务"},
 		{Role: "tool", Content: "[已回收] Bash 的旧输出…"},
 	}
-	next, _ := m.Update(compressionResultMsg{
-		err:              errors.New("历史不足 15% 窗口,无需压缩"),
-		manual:           true,
-		reclaimedCount:   7,
-		reclaimedFreed:   40_000,
-		reclaimedHistory: newHist,
-	})
+	next, _ := m.Update(app.Update{Kind: "compacted", State: app.State{History: newHist}, Text: app.RecoveryNote("历史不足 15% 窗口,无需压缩", 7, 40000)})
 	got := next.(model)
 
 	if len(got.history) != 2 || got.history[0].Content != "任务" {
@@ -82,11 +76,7 @@ func TestCompressionResult_NoReclaimFallsBackToSkip(t *testing.T) {
 	m := model{}
 	m.chatContent = newChatLog(1 << 20)
 
-	next, _ := m.Update(compressionResultMsg{
-		err:    errors.New("user 轮数不足,无需压缩"),
-		manual: true,
-		// reclaimedCount == 0
-	})
+	next, _ := m.Update(app.Update{Kind: "compacted", Text: app.RecoveryNote("user 轮数不足,无需压缩", 0, 0)})
 	if !strings.Contains(next.(model).chatContent.String(), "压缩跳过") {
 		t.Error("reclaim 也没回收时应报'压缩跳过'")
 	}

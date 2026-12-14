@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"axoncode/agent"
+	"axoncode/app"
 	"axoncode/session"
 )
 
@@ -26,8 +27,8 @@ func TestStartupConversationCreationFailurePreservesDraftAndHistory(t *testing.T
 		t.Fatal(err)
 	}
 	m := buildBannerSampleModel(100, 30)
-	m.session = sess
 	m.pendingNewConv = true
+	attachTestService(t, &m, sess)
 	m, cmd := m.submitUserInput("new question")
 	if cmd != nil || m.streaming || !m.pendingNewConv || sess.CurrentConversation() != "default" {
 		t.Fatal("session creation failure must abort submission and leave the transition retryable")
@@ -42,6 +43,7 @@ func TestStartupConversationCreationFailurePreservesDraftAndHistory(t *testing.T
 	if cmd == nil || m.pendingNewConv || sess.CurrentConversation() == "default" {
 		t.Fatal("retry should submit into a new conversation")
 	}
+	m.service.Close()
 	if err := sess.SwitchConversation("default"); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +81,12 @@ func TestStartupRestoresLegacyJSONLThroughSessionPicker(t *testing.T) {
 	if err := sess.SwitchConversation("default"); err != nil {
 		t.Fatal(err)
 	}
-	m := initialModel(agent.ModelConfig{}, false, "test", nil, nil, "")
+	runtime, openErr := app.Open(agent.ModelConfig{})
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	defer runtime.Close()
+	m := initialModel(agent.ModelConfig{}, false, "test", runtime, nil, "")
 	if !m.pendingNewConv || len(m.history) != 0 {
 		t.Fatal("legacy history should be preserved behind the clean startup screen")
 	}
@@ -108,8 +115,8 @@ func TestRenameOnCleanStartupLeavesPreviousTitle(t *testing.T) {
 	}
 	sess.SetConvTitle("old title")
 	m := buildBannerSampleModel(100, 30)
-	m.session = sess
 	m.pendingNewConv = true
+	attachTestService(t, &m, sess)
 	m.handleSessionRenameCommand("/session-rename new title")
 	if m.pendingNewConv || sess.CurrentConversation() == "default" || sess.ConvTitle() != "new title" {
 		t.Fatal("rename should apply to the new conversation")

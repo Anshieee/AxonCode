@@ -37,8 +37,7 @@ func TestPasteInterruptRefillKeepsPlaceholder(t *testing.T) {
 	t.Logf("[paste] input=%q", ph)
 
 	// 2) 回车发送(此时 streaming=true,pendingInputOriginal=占位符)
-	em, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	m = em.(model)
+	submitTestInput(t, &m)
 	defer m.turn.Cancel()
 
 	// 3) 连续两次 Esc(窗口内)→ 打断,回填输入框
@@ -46,9 +45,12 @@ func TestPasteInterruptRefillKeepsPlaceholder(t *testing.T) {
 	m = mm2.(model)
 	mm3, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEsc}))
 	m = mm3.(model)
-	turn := m.turn
-	for event := range turn.Events() {
-		m = mustModel(m.Update(turnEventMsg{turn: turn, event: event}))
+	for m.streaming {
+		u, ok := m.updates.Next()
+		if !ok {
+			t.Fatal("missing cancellation")
+		}
+		m = mustModel(m.Update(u))
 	}
 	t.Logf("[interrupt] input=%q streaming=%v", m.input.Value(), m.streaming)
 
@@ -87,8 +89,7 @@ func TestPasteSubmittedHistoryContainsFullText(t *testing.T) {
 	raw := crlfText(190)
 	mm, _ := m.Update(tea.PasteMsg{Content: raw})
 	m = mm.(model)
-	em, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	m = em.(model)
+	submitTestInput(t, &m)
 	defer m.turn.Cancel()
 	content := m.history[len(m.history)-1].Content
 	if !strings.Contains(content, "行内容0") || strings.Contains(content, "[Pasted text #") {

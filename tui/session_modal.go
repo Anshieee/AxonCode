@@ -5,8 +5,6 @@ import (
 	"strings"
 
 	"axoncode/agent"
-	"axoncode/runner"
-	"axoncode/web"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -17,11 +15,11 @@ import (
 
 // openSessionListModal 弹出历史对话列表,默认光标落在当前对话上。
 func (m *model) openSessionListModal() {
-	if m.session == nil {
+	if m.service == nil {
 		m.appendChat("System", "会话存储不可用")
 		return
 	}
-	m.sessionConvs = m.session.ListConversations()
+	m.sessionConvs = m.service.Sessions()
 	m.sessionListIdx = 0
 	for i, c := range m.sessionConvs {
 		if c.Active && !m.pendingNewConv {
@@ -48,11 +46,13 @@ func (m *model) submitSessionSwitch() {
 	if target.Active && !m.pendingNewConv {
 		return
 	}
-	if err := m.session.SwitchConversation(target.ID); err != nil {
-		m.appendChat("System", "切换失败:"+err.Error())
+	if err := m.service.Switch(target.ID); err != nil {
+		m.appendChat("System", err.Error())
 		return
 	}
-	m.loadCurrentConversation()
+	m.syncState(m.service.Snapshot())
+	m.chatContent.Reset()
+	rebuildChatFromHistory(m.chatContent, m.history)
 	title := target.Title
 	if title == "" {
 		title = T("session.untitled")
@@ -62,124 +62,14 @@ func (m *model) submitSessionSwitch() {
 
 // startNewConversation 新建一条空对话并切过去(/new)。流式中拒绝。
 func (m *model) startNewConversation() {
-	if m.streaming || m.compacting {
-		m.appendChat("System", T("session.streaming"))
+	if err := m.service.NewSession(); err != nil {
+		m.appendChat("System", err.Error())
 		return
 	}
-	if m.session == nil {
-		return
-	}
-	// 若当前本来就是启动后的待建空白新会话，无需再落盘一个空目录，直接重置视图即可。
-	if m.pendingNewConv {
-		m.history = nil
-		m.summary = ""
-		m.plan = nil
-		m.planKind = ""
-		m.lastUsage = nil
-		m.chatContent.Reset()
-		m.openWelcomeBanner()
-		m.appendChat("System", T("session.new"))
-		return
-	}
-	if _, err := m.session.NewConversation(); err != nil {
-		m.appendChat("System", "新建对话失败:"+err.Error())
-		return
-	}
-	// 新对话视作一次"启动":刷新 AGENTS.md 快照,让新会话用上最新偏好。
-	agent.RefreshPreferences(m.workspace)
-	m.loadCurrentConversation()
+	m.syncState(m.service.Snapshot())
+	m.chatContent.Reset()
 	m.openWelcomeBanner()
 	m.appendChat("System", T("session.new"))
-}
-
-// ensureNewConversation 将启动时的空白对话落盘，成功后才允许写入消息和会话状态。
-func (m *model) ensureNewConversation() error {
-	if !m.pendingNewConv || m.session == nil {
-		return nil
-	}
-	if _, err := m.session.NewConversation(); err != nil {
-		return err
-	}
-	m.pendingNewConv = false
-	m.session.SaveWorkingMode(string(m.workingMode))
-	m.session.SaveModelPin(m.modelPin)
-	m.broadcastSessions()
-	return nil
-}
-
-// loadCurrentConversation 把 session 当前对话(convDir 指向的)载入内存并重画对话区。
-// 复位 history/summary/plan,再按 history.gob 重建。镜像启动加载逻辑(含老 gob 的 system/摘要兼容)。
-func (m *model) loadCurrentConversation() {
-	m.pendingNewConv = false
-	m.history = nil
-	m.summary = ""
-	m.plan = nil
-	m.planKind = ""
-	m.lastUsage = nil
-	// 切会话:影子档位归零;代数 +1 让另一会话在飞的影子结果 gen 失配被丢弃(不串台存错会话)。
-	m.shadowDonePct = 0
-	m.compactGen++
-	m.chatContent.Reset()
-	if m.session != nil {
-		m.workingMode = agent.NormalizeWorkingMode(m.session.LoadWorkingMode()) // 切会话同步工作模式
-		m.restoreModelPin(m.session.LoadModelPin())                             // 切会话同步 /model 锁定(issue #43)
-		m.summary = m.session.LoadSummary()
-		if u := m.session.LoadUsage(); u != nil {
-			m.lastUsage = &agent.UsageInfo{
-				PromptTokens:          u.PromptTokens,
-				CompletionTokens:      u.CompletionTokens,
-				PromptCacheHitTokens:  u.PromptCacheHitTokens,
-				PromptCacheMissTokens: u.PromptCacheMissTokens,
-			}
-		}
-		if gobHistory, fromJSONL := runner.LoadHistory(m.session); len(gobHistory) > 0 {
-			if gobHistory[0].Role == "system" {
-				gobHistory = gobHistory[1:]
-			}
-			if len(gobHistory) > 0 && gobHistory[0].Role == "assistant" &&
-				strings.HasPrefix(gobHistory[0].Content, "## 会话摘要") {
-				if m.summary == "" {
-					m.summary = strings.TrimPrefix(gobHistory[0].Content, "## 会话摘要\n")
-				}
-				gobHistory = gobHistory[1:]
-			}
-			// 同启动路径:切过去的会话也可能带着空内容消息,不修就会一直 400。
-			var rep agent.HistoryRepair
-			gobHistory, rep = agent.RepairHistory(gobHistory)
-			m.history = gobHistory
-			rebuildChatFromHistory(m.chatContent, gobHistory)
-			if fromJSONL {
-				m.appendChat("System", fmt.Sprintf(T("misc.history_suffix"), len(gobHistory)))
-			}
-			if rep.Any() { // 排在重建之后,否则提示会顶到整段历史上方
-				m.appendChat("System", fmt.Sprintf("检测到历史记录有损坏并已修复(补全 %d 条、丢弃 %d 条)",
-					rep.Filled, rep.Dropped))
-			}
-		}
-	}
-	m.refreshViewport()
-	m.chatViewport.GotoBottom()
-	// 镜像给 web:载入新会话的消息 + 同步控制态(工作模式按会话恢复,故一并广播)。
-	// 终端 /new、/sessions 与 web 按钮都经此函数,故 web 镜像两边都能跟上。
-	m.broadcastSessionLoaded()
-	m.broadcastControlState()
-}
-
-// maybeSetConvTitle 在对话还没标题时,用当前这条用户输入当标题(截断)。
-// 返回是否真的设置了标题(供调用方决定要不要广播会话列表给 web)。
-func (m *model) maybeSetConvTitle(userText string) bool {
-	if m.session == nil {
-		return false
-	}
-	if strings.TrimSpace(m.session.ConvTitle()) != "" {
-		return false
-	}
-	t := strings.TrimSpace(userText)
-	if t == "" {
-		return false
-	}
-	m.session.SetConvTitle(truncTitle(t, 40))
-	return true
 }
 
 // toggleStatusPanel 显隐右侧状态栏并记忆到 meta。chat 宽度随之变化,需重设 viewport 宽度、
@@ -200,7 +90,7 @@ func (m *model) toggleStatusPanel() {
 func (m *model) toggleThinking() {
 	m.showThinking = !m.showThinking
 	metaUpdate(func(mm *meta) { mm.ShowThinking = m.showThinking })
-	m.broadcast(web.Event{Kind: "show_thinking", Text: onOff(m.showThinking)}) // 同步给 web
+	m.publish("show_thinking", onOff(m.showThinking)) // 同步给 web
 	if m.showThinking {
 		m.chatContent.Open(kindSystem, T("thinking.on"))
 	} else {

@@ -2,13 +2,11 @@ package tui
 
 import (
 	"axoncode/agent"
-	"axoncode/agent/router"
-	"axoncode/mcp"
+	"axoncode/app"
 	"axoncode/runner"
 	"axoncode/session"
 	"axoncode/skill"
 	"axoncode/tools"
-	"axoncode/web"
 	"axoncode/workflow"
 	"context"
 	"fmt"
@@ -17,7 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -172,14 +170,9 @@ type model struct {
 	activeModelRole string
 
 	// modelPin 是用户用 /model 锁定的模型:"auto"(默认,走语义路由) / "flash" / "pro"。
-	// 锁定时作为 forceRole 传给 StartStream 绕过路由,并在压缩后重注锁定提示对。
+	// 用于显示当前路由选择。
 	modelPin      string
 	activeModelID string
-
-	// visionByModel 是各模型(key=模型@base_url)是否支持视觉输入。启动时从 meta 缓存读入垫初值,
-	// 随后由探针回执(visionCapMsg)和运行时自愈(VisionUnsupportedMsg)更新(见 vision.go)。
-	// 取值缺省 false → 发图走 OCR;true → 发图渲染成 base64 内联,不走 OCR。
-	visionByModel map[string]bool
 
 	// balance 是右栏「模型厂商」段展示的账户剩余金额串(已含币种符号,如 "¥110.00")。
 	// "" = 尚未探到(不显示);"-" = 该供应商不支持查询(见 balance.go / agent.ProbeBalance)。
@@ -192,8 +185,10 @@ type model struct {
 	workingMode agent.WorkingMode // 工作模式 kp/openspec/sp(默认 kp);每轮注入对应 skill 引导;按 session 保存/恢复
 	history     []agent.ChatMessage
 
-	runner *runner.Runner
-	turn   *runner.Turn
+	service     *app.Service
+	initialized bool
+	updates     *app.Subscription
+	turn        app.Turn
 
 	status    string
 	streaming bool
@@ -298,10 +293,7 @@ type model struct {
 	// RetryNoticeMsg 时置;请求成功(Token/ReasoningToken/ToolCallStart)或彻底结束(Done/Err)时清空。
 	retryNotice string
 
-	// session 是当前 workspace 的持久化句柄。启动时建/打开 ~/.axoncode/sessions/{sid}/,
-	// 写时机:user enter 后 + assistant 流结束(StreamDoneMsg)时各 append 一行。
-	// Memory 工具通过 tools.SetMemorySession 拿到同一句柄,扫 jsonl 命中关键词。
-	session *session.Manager
+	sessionID string
 	// pendingNewConv 为 true 表示启动时检测到磁盘上已有历史会话，但本轮以“干净新会话”起手
 	// （对齐 Claude Code / Kimi Code 体验，不在启动屏倾倒旧记录）；首次发送消息时才懒创建
 	// 新会话目录（避免反复开/关产生空会话），之前会话完整保留在 /sessions 中随时可恢复。
@@ -321,18 +313,8 @@ type model struct {
 	// 不再作为 history[0] 消息存在;持久化在 state.json 的 summary 字段。
 	summary string
 
-	// 重启缓存友好压缩:detectRestartCompaction 检测到前缀变化时暂存上次前缀快照,
-	// Init 时用 restartCompactionCmd 在首请求前跑一次压缩(见 prefix_cache.go)。
-	pendingCompactModel string
-	pendingCompactSys   string
-	pendingCompactTools string
-
-	// compacting:压缩 Cmd 在飞时为 true。三个触发点(80%/重启/空闲)都 gate 在它上,
-	// 防止并发压缩(否则第二个结果的 cutIdx 会越界已截断的 history → panic)。
-	compacting bool
-
-	// compactingFG:仅手动 /compact 期间为 true —— 前台阻塞式压缩。footer 显示 spinner「压缩中…」,
-	// 期间挡住普通消息提交,避免后台异步时用户又发消息、与压缩截断 history 抢同一段。自动压缩不置此位(仍后台)。
+	// 服务发来的会话压缩状态，用于显示进度和选择输入交互。
+	compacting   bool
 	compactingFG bool
 
 	// compactingInTurn:agent 在**一轮进行中**做自动压缩期间为 true(CompactingMsg 置位,
@@ -341,15 +323,6 @@ type model struct {
 	// 复位靠消息,而中断时终止事件会复位标记,真加了锁就可能永久锁死输入框。
 	// 完成、失败和中断事件都清除该标记。
 	compactingInTurn bool
-
-	// 影子热压(shadow checkpoint):轮末上下文跨过 shadowPoints(30/45/60%)时,后台预算一份 checkpoint+cut
-	// 存盘(不改实时态、不重建 system prompt),供 >1h 冷重启时用,省冷 prefill 全量历史。
-	//   - shadowing:影子 Cmd 在飞时为 true,防并发影子。
-	//   - shadowDonePct:已影子到的最高档(0/30/45/60);实时压缩落地后重置 0。
-	//   - compactGen:实时压缩代数,影子结果带它回来比对,过期(实时压缩已发生)则丢弃。
-	shadowing     bool
-	shadowDonePct int
-	compactGen    int
 
 	// pendingInputOriginal:本轮用户输入「原始形态」(含长文本粘贴占位符 [Pasted text #N +X lines],
 	// 未展开)。仅供「打断后回填输入框」使用,保持占位符形态避免塞爆输入框被截断。
@@ -402,9 +375,9 @@ type model struct {
 	providerModalIdx  int
 	providerNames     []string
 
-	// MCP:mcpMgr 管理外部 MCP server 连接与工具注入(启动时后台连接配置里的 server)。
+	// 使用同一工作区的 MCP 与工作流命令。
 	// /mcp-add 弹单行输入框(格式 "名称 命令 [参数...]");/mcp-delete 弹 server 列表选删。
-	mcpMgr        *mcp.Manager
+	runtime       *app.Workspace
 	showMcpAdd    bool
 	mcpAddInput   textinput.Model
 	mcpAddErr     string
@@ -486,24 +459,9 @@ type model struct {
 	// 内存占用极小(每个实例约几 KB,通常活跃 1-2 个 width)。
 	mdRenderers map[int]*glamour.TermRenderer
 
-	// web dashboard:hub 为 nil 表示 web 关闭(所有广播走 broadcast() 守卫跳过)。
-	// webURL 非空时右栏显示 ◆ WEB 地址。srv 用于 /web-config 改完后热重绑监听。
-	hub    *web.Hub
-	srv    *web.Server
+	srv    listener
 	webURL string
-
-	// lastCgStatus 是最近一次广播给 web 的代码图谱状态;codegraph 在后台异步变(loading→ready),
-	// 借 blink tick 轮询、变了才广播,让 web 状态跟上 TUI(TUI 是每帧直接读 atomic)。
-	lastCgStatus string
 }
-
-// webInputMsg 是浏览器提交的输入,经 program.Send 注入,走和终端 Enter 完全相同的提交逻辑。
-type webInputMsg struct{ text string }
-
-// 左栏操作:压缩会话 / MCP 增删(经 program.Send 注入,走相同 Update)。
-type webCompactMsg struct{}
-type webMcpAddMsg struct{ cfg mcp.ServerConfig }
-type webMcpDeleteMsg struct{ name string }
 
 // finishInterrupted applies the runtime's cancellation event to terminal state.
 func (m model) finishInterrupted() model {
@@ -524,48 +482,7 @@ func (m model) finishInterrupted() model {
 	return m
 }
 
-// 控制类 web 消息:浏览器点按钮经 program.Send 注入,复用终端同一套切换逻辑。
-type webNewSessionMsg struct{}                      // 新建会话
-type webSwitchSessionMsg struct{ id string }        // 切换到某会话
-type webRenameSessionMsg struct{ id, title string } // 重命名会话
-type webDeleteSessionMsg struct{ id string }        // 删除会话
-type webSetModelMsg struct{ role string }           // 路由 auto/flash/pro
-type webSetModeMsg struct{ mode string }            // 权限模式 plan/auto/review
-type webSetSandboxMsg struct{ mode string }         // 沙箱 off/native/docker
-type webSetWorkingModeMsg struct{ mode string }     // 工作模式
-type webSetLangMsg struct{ lang string }            // 界面语言 zh/en
-
-// compressionResultMsg 会话压缩完成后的结果,由异步 tea.Cmd 发回 Update。
-type compressionResultMsg struct {
-	summary         string
-	cutIdx          int // 从 snapshot 算出的截断位置
-	compressedTurns int // 本次压缩的 user 轮数
-	err             error
-	manual          bool // true = /compact 手动触发:失败要给用户反馈,而非像后台触发那样静默
-
-	// 手动 /compact 压不动(轮数不足)时的 reclaim 兜底结果(见 compactCmd)。reclaimedCount>0 表示
-	// 压缩虽跳过,但改回收了工具输出:此时用 reclaimedHistory 替换 history,并提示回收量而非报"跳过"。
-	reclaimedCount   int
-	reclaimedFreed   int
-	reclaimedHistory []agent.ChatMessage
-}
-
-// shadowResultMsg 影子热压完成后的结果。只存盘、不改实时态;gen 用于丢弃过期结果。
-type shadowResultMsg struct {
-	checkpoint string
-	cut        int
-	gen        int // 触发时的 compactGen;回来时若与当前不符,说明期间发生过实时压缩,丢弃
-	err        error
-}
-
-// 轮末会话压缩的触发阈值走 agent.CompactTriggerTokens(ctxWin) —— 与 agent 包轮内 auto-compact
-// 用同一个动态阈值(按窗口缩放 headroom),单一真相源,避免两处不一致。
-
-// shadowPoints 影子热压的触发档位(上下文用量百分比)。30 起步:保留目标是窗口 15%,
-// 在更低档位处 history < keepTarget 会被 RunCompression 拒(白跑);30% 起 history 才够压。
-var shadowPoints = []int{30, 45, 60}
-
-func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub *web.Hub, srv *web.Server, webURL string) model {
+func initialModel(models agent.ModelConfig, needsSetup bool, version string, w *app.Workspace, srv listener, webURL string) model {
 	vp := viewport.New()
 	vp.MouseWheelDelta = mouseWheelDelta()
 
@@ -635,75 +552,10 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 		activeID = models.Pro.Model
 	}
 
-	wd, _ := os.Getwd()
-
-	// 当前 workspace 的会话持久化。建/打开 ~/.axoncode/sessions/{sha1(wd)[:16]}/。
-	// 失败(权限/磁盘满)不致命 —— sess=nil 时 appendChat 跳过持久化,Memory 工具返回禁用提示。
-	sess, sessErr := session.New(wd)
-	var orphaned []session.OrphanRemoval
-	if sessErr == nil {
-		tools.SetMemorySession(sess)
-		// 每次启动清一次孤儿会话:workspace 目录已经不在了的,整个 session 目录删掉。
-		// 判据很保守(见 session.CleanupOrphaned),放在 session.New 之后跑 —— 当前会话
-		// 的 id 传进去做白名单,自己永远不会被自己删掉。
-		orphaned = session.CleanupOrphaned(sess.SessionID())
-	}
-
-	// Skill 加载器:多来源发现(兼容 Claude Code / opencode / cursor / agents 生态)。
-	// workspace 优先于 global,同名覆盖。任一目录不存在不报错。
-	// 用户没建任何 skill 时 catalog 为空,system prompt 不挂"Available Skills"段。
-	home, _ := os.UserHomeDir()
-	skill.CleanupExtractedBuiltins(home) // 一次性清掉旧版解压到 ~/.axoncode/skills 的内置副本(现改为从 embed 加载)
-	workspaceSkillDirs := []string{
-		filepath.Join(wd, ".axoncode", "skills"),
-	}
-	globalSkillDirs := []string{
-		filepath.Join(home, ".agents", "skills"),
-		filepath.Join(home, ".claude", "skills"),
-		filepath.Join(home, ".axoncode", "skills"),
-	}
-	loader := skill.New(workspaceSkillDirs, globalSkillDirs)
-	tools.SetSkillLoader(loader)
-	skillCatalog := skill.Catalog(loader)
-
-	// workflow:.axoncode/workflows/*.js(项目级覆盖全局),/workflow 命令加载执行。
-	wfProjectDirs, wfGlobalDirs := workflow.DefaultDirs(wd, home)
-	workflowLoader := workflow.New(wfProjectDirs, wfGlobalDirs)
-
-	// 代码图谱:绑定到当前 workspace 根,懒构建(首次 CodeGraph 调用时才遍历解析)。
-	tools.SetCodeGraphRoot(wd)
-
-	// 单次 Write 的 content 上限:按上下文窗口自适应算出来注入工具层(见 agent.WriteContentLimitFor)。
-	// 大写入的参数进了 assistant.tool_calls 就压不掉也回收不了(compact 保护最近 2 轮、reclaim 只管
-	// role=tool 的输出),小窗口模型单条就能顶爆,所以只能在源头挡。换模型(窗口变了)时要重设。
-	tools.SetWriteContentLimit(agent.WriteContentLimitFor(models))
-
-	// 沙箱:绑定 workspace(docker 挂载用)+ 恢复上次模式/镜像。docker 模式下首条命令惰性起容器;
-	// 若彼时 docker 不可用,EnsureDockerContainer 会给清晰错误,用户可 /sandbox native 切回。
-	tools.SetSandboxWorkspace(wd)
-	if mm := metaGet(); mm.SandboxDockerImage != "" {
-		tools.SetSandboxDockerImage(mm.SandboxDockerImage)
-	}
-	switch metaGet().Sandbox {
-	case string(tools.SandboxDocker):
-		tools.SetSandboxMode(tools.SandboxDocker)
-	case string(tools.SandboxOff):
-		tools.SetSandboxMode(tools.SandboxOff)
-	} // 其余(空 / native)走默认 native,无需设置
-
-	// MCP:后台连接 ~/.axoncode/mcp.json 里配置的 server,连上后把它们的工具注入给 LLM。
-	// 失败只记状态、不影响启动;没配置则什么都不做。
-	mcpMgr := mcp.NewManager()
-	mcpMgr.ConnectAll()
-
-	// 视觉能力:先用缓存里上次的值给本会话垫个初值;每次启动都会重探(见 Init → visionProbeCmds),
-	// 探针结果经 visionCapMsg 回灌当前会话并覆盖缓存。
-	visionByModel := loadVisionCaps(models)
-	// 粘贴图片缓存:跟 OCR 解耦后改由这里按时效清理(超过 7 天的旧图删掉),不阻塞启动。
-	go tools.SweepPasteCache(7 * 24 * time.Hour)
-
+	wd, orphaned := w.Root, w.Orphaned
+	loader, skillCatalog, workflowLoader := w.Skills, w.Catalog, w.Workflows
 	m := model{
-		mcpMgr:            mcpMgr,
+		runtime:           w,
 		mcpAddInput:       mi,
 		skillAddInput:     ski,
 		webConfigInput:    wci,
@@ -711,7 +563,6 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 		chatViewport:      vp,
 		input:             ti,
 		models:            models,
-		visionByModel:     visionByModel,
 		activeModelRole:   role,
 		activeModelID:     activeID,
 		modelPin:          "auto",
@@ -725,32 +576,17 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 		spinner:           sp,
 		workspace:         wd,
 		setupInput:        si,
-		session:           sess,
+		sessionID:         w.Session.SessionID(),
 		skillLoader:       loader,
 		skillCatalog:      skillCatalog,
 		workflowLoader:    workflowLoader,
-		hub:               hub,
+		service:           w.Service,
 		srv:               srv,
 		webURL:            webURL,
 		inputHistoryIndex: -1,
 	}
 
-	// 启动以干净新对话起手（对标 Claude Code / Kimi Code）：
-	// 不再自动把历史记录或冗余的 "当前模式: auto, 模型: ..." 倾倒在欢迎横幅上方。
-	// 若当前会话目录已有历史 history.gob，仅顺手为缺标题的老会话补齐标题，并标记 pendingNewConv=true，
-	// 待用户首次发送消息时再懒新建会话目录，旧会话完整保留在 /sessions 中随时可切回。
-	m.restoreModelPin("")
-	if sess != nil {
-		history, _ := runner.LoadHistory(sess)
-		if len(history) > 0 || sess.LoadSummary() != "" {
-			if sess.ConvTitle() == "" {
-				if t := firstUserText(history); t != "" {
-					sess.SetConvTitle(truncTitle(t, 40))
-				}
-			}
-			m.pendingNewConv = true
-		}
-	}
+	m.syncState(w.Snapshot())
 
 	// 第一步的候选列表(预设 + provider.yaml 里已存的自定义名),首次启动和 /config 都靠它。
 	m.refreshSetupProviders()
@@ -777,10 +613,9 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 		m.appendChat("System", fmt.Sprintf(T("session.orphan_cleaned"), len(orphaned))+"\n"+strings.Join(paths, "\n"))
 	}
 
-	// 路由样板句:用户在 ~/.axoncode/router.yaml 增删过就用他的,否则用内置默认表。
-	// 放在 welcome 之后:解析失败要往聊天区报一行,不能静默(见 router_cmd.go)。
-	m.loadRouterPatterns()
-
+	for _, note := range w.StartupNotes {
+		m.appendChat("System", note)
+	}
 	// web 控制面板启用时,在 chat 区给出可点击 / 可复制的地址 —— 浏览器里能新建会话、
 	// 切会话、切权限/沙箱/工作模式,状态与终端实时对齐。
 	if webURL != "" {
@@ -797,14 +632,6 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, hub
 	if hint := clipboardTextHint(); hint != "" {
 		m.appendChat("System", hint)
 	}
-
-	// 偏好快照:启动时读一次 AGENTS.md 冻结进缓存,本会话每轮复用(只在压缩/重启时再刷新)。
-	// 必须在 detectRestartCompaction 之前 —— 它算前缀签名要包含当前偏好。
-	agent.RefreshPreferences(m.workspace)
-
-	// 重启检测:若 prompt/工具/mcp 相对上次会话变了、历史又够大,标记需在首请求前压缩
-	//(此刻前缀已失效,趁机压缩,且复刻旧前缀命中热缓存 —— 见 prefix_cache.go)。
-	m.detectRestartCompaction()
 
 	// endpoint / 模型 / 模式信息全部移到右栏(rightPanelView 直接读 m.models / m.baseURL),
 	// chat 区不再发开场 System 消息,保持干净
@@ -850,36 +677,13 @@ func detectAppSideCursorBlink() bool {
 	return os.Getenv("TERM_PROGRAM") == "vscode"
 }
 
-// broadcast 把事件发给 web hub(关闭时 hub==nil,直接跳过)。
-func (m model) broadcast(ev web.Event) {
-	if m.hub != nil {
-		m.hub.Broadcast(ev)
-	}
-}
-
-// broadcastQueued 把当前排队待发送列表整份推给 web,让浏览器在输入框上方显示"待发送"区
-// (对齐 TUI 的 queuedDisplayLines)。queuedInput 每次增删后调用;空列表即清空前端展示。
-func (m model) broadcastQueued() {
-	m.broadcast(web.Event{Kind: "queued", Queued: append([]string(nil), m.queuedInput...)})
-}
-
-// applyMode 切换权限模式(plan/auto/review),落一条系统提示进历史/会话,并广播给 web。
-// 终端 /plan /auto /review 与 web 按钮共用此入口。非法 mode 直接忽略。
 func (m *model) applyMode(mode agent.AgentMode) {
-	switch mode {
-	case agent.AgentMode_Plan, agent.AgentMode_Auto, agent.AgentMode_Review:
-	default:
+	if !m.control("mode", string(mode)) {
 		return
 	}
 	m.mode = mode
 	m.invalidateBanner()
-	msg := modeNotification(mode, m.activeModelRole)
-	m.history = append(m.history, agent.ChatMessage{Role: "assistant", Content: msg})
-	m.appendChat("assistant", msg)
-	if m.session != nil && !m.pendingNewConv {
-		_ = m.session.Append("assistant", msg)
-	}
-	m.broadcast(web.Event{Kind: "mode", Text: string(mode)})
+	m.appendChat("assistant", modeNotification(mode, m.activeModelRole))
 }
 
 // applyLang 切换界面语言并广播给 web。终端 /lang 弹窗与 web 语言下拉共用此入口。
@@ -887,7 +691,7 @@ func (m *model) applyLang(picked Lang) {
 	SetLang(picked)
 	m.invalidateBanner()
 	m.refreshViewport() // 顶部横幅 / palette 的 desc 等都要按新语言重画
-	m.broadcast(web.Event{Kind: "lang", Text: string(picked)})
+	m.control("lang", string(picked))
 	name := "中文"
 	if picked == LangEN {
 		name = "English"
@@ -919,146 +723,9 @@ func onOff(b bool) string {
 	return "off"
 }
 
-// broadcastControlState 把全部控制态(权限模式 / 沙箱 / 工作模式 / 代码图谱 + 会话列表)
-// 推给 web,使浏览器状态栏与 TUI 对齐。启动时与每次切会话后调用。
-func (m model) broadcastControlState() {
-	if m.hub == nil {
-		return
-	}
-	m.broadcast(web.Event{Kind: "vendor", Text: endpointHost(m.models)})
-	m.broadcast(web.Event{Kind: "routing", Text: m.modelPin})
-	m.broadcast(web.Event{Kind: "mode", Text: string(m.mode)})
-	m.broadcast(web.Event{Kind: "sandbox", Text: string(tools.CurrentSandboxMode())})
-	m.broadcast(web.Event{Kind: "working_mode", Text: string(m.workingMode)})
-	m.broadcast(web.Event{Kind: "codegraph", Text: tools.CodeGraphStatus()})
-	m.broadcast(web.Event{Kind: "show_thinking", Text: onOff(m.showThinking)})
-	m.broadcastSessions()
-}
-
-// broadcastSessions 把会话列表(对齐 TUI /sessions)推给 web,供前端点击切换。
-func (m model) broadcastSessions() {
-	if m.hub == nil || m.session == nil {
-		return
-	}
-	convs := m.session.ListConversations()
-	// web 会话列表按创建时间排序(新建在前),保持稳定 —— 不随聊天 last_seen 重排。
-	sort.Slice(convs, func(i, j int) bool { return convs[i].CreatedAt.After(convs[j].CreatedAt) })
-	out := make([]web.SessionInfo, 0, len(convs))
-	for _, c := range convs {
-		title := c.Title
-		if title == "" {
-			title = T("session.untitled")
-		}
-		out = append(out, web.SessionInfo{ID: c.ID, Title: title, Active: c.Active && !m.pendingNewConv})
-	}
-	m.broadcast(web.Event{Kind: "sessions", Sessions: out})
-}
-
-// broadcastSessionLoaded 在切换 / 新建会话后,把当前会话的 user/assistant 消息推给 web,
-// 让浏览器聊天区也跟着切过去(也用于启动时把已恢复的历史镜像给晚连接的浏览器)。
-func (m model) broadcastSessionLoaded() {
-	if m.hub == nil {
-		return
-	}
-	// 工具结果:历史里 tool 角色消息按 ToolCallID 携带输出,先建映射供工具条还原。
-	toolOut := map[string]string{}
-	for _, h := range m.history {
-		if h.Role == "tool" && h.ToolCallID != "" {
-			toolOut[h.ToolCallID] = h.Content
-		}
-	}
-	msgs := make([]web.Message, 0, len(m.history))
-	for _, h := range m.history {
-		switch h.Role {
-		case "user":
-			if strings.TrimSpace(h.Content) == "" {
-				continue
-			}
-			msgs = append(msgs, web.Message{Role: "user", Content: h.Content})
-		case "assistant":
-			if strings.TrimSpace(h.Content) != "" {
-				msgs = append(msgs, web.Message{Role: "assistant", Content: h.Content})
-			}
-			// 还原该 assistant 消息发起的工具调用,内联到对话流。
-			// 历史不存 success 标志,统一按已完成("done")展示。
-			for _, tc := range h.ToolCalls {
-				msgs = append(msgs, web.Message{
-					Role:   "tool",
-					ID:     tc.ID,
-					Name:   tc.Function.Name,
-					Args:   tc.Function.Arguments,
-					Status: "done",
-					Output: toolOut[tc.ID],
-				})
-			}
-		}
-		// 其余(tool 结果 / system)不单独成行:tool 结果已并入上面的工具条。
-	}
-	m.broadcast(web.Event{Kind: "session_loaded", Messages: msgs})
-}
-
-// submitUserInput 是终端 Enter 和 web 输入共用的提交入口:
-// 斜杠命令直接执行;否则构造 user 消息、落盘、广播 user_message,并启动 agent stream。
-// 不碰输入框(textarea 清空由 Enter 分支自己做)。
-// popQueuedInput 弹出一条排队输入(FIFO)并作为新一轮提交,返回 ok=true 表示确有排队被发出。
-// 只在 streaming 已置 false 后调用(StreamDoneMsg / 压缩完成),此时可安全开下一轮;剩余排队
-// 随它这一轮的 StreamDoneMsg 再次触发,链式逐条发出。
-func (m model) popQueuedInput() (model, tea.Cmd, bool) {
-	if len(m.queuedInput) == 0 {
-		return m, nil, false
-	}
-	next := m.queuedInput[0]
-	m.queuedInput = m.queuedInput[1:]
-	m.broadcastQueued() // 弹出一条 → 同步缩短前端待发送区(submitUserInput 随后广播 user_message)
-	var cmd tea.Cmd
-	m, cmd = m.submitUserInput(next)
-	return m, cmd, true
-}
-
-// applyStaleShadow 在「提交新一轮」前调用:若距上次请求 > cacheWarmWindow(DeepSeek 前缀缓存大概率
-// 已凉),且有会话中趁热预存的影子 checkpoint(且尚未套用),就把它落地——m.summary 换成影子、
-// history 截到切点后,省掉冷 prefill 整段历史。<1h 不动(全量蹭服务端热缓存)。
-//
-// 缓存失效只看"距上次请求多久"(服务端、与重启无关),所以重启后首条消息和挂机回来走同一逻辑。
-// 幂等守卫 cp != m.summary 防重复套用(扛清理失败 / 崩溃 / 连续触发)。显示区(m.chatContent)仍全量,
-// 只截发给模型的 history(与压缩行为一致)。
-func (m *model) applyStaleShadow() {
-	if m.session == nil || len(m.history) == 0 {
-		return
-	}
-	t, ok := m.session.PrefixSnapshotTime()
-	if !ok || time.Since(t) <= cacheWarmWindow {
-		return // 没发过请求 / 缓存还热 → 用全量(命中热缓存更快)
-	}
-	cp, cut := m.session.LoadShadow()
-	if cp == "" || cp == m.summary || cut <= 0 || cut > len(m.history) {
-		return
-	}
-	if err := m.session.SaveSummary(cp); err != nil {
-		m.reportSummaryError(err)
-		return
-	}
-	m.summary = cp
-	m.history = agent.CutHistory(m.history, cut) // 影子切点同样可能落在轮内,按需补回任务原文
-	_ = m.session.SaveGob("history.gob", m.history)
-	m.session.ClearShadow()
-}
-
-func (m *model) reportSummaryError(err error) {
-	note := fmt.Sprintf(T("compact.save_failed"), err)
-	m.appendChat("System", note)
-	m.broadcast(web.Event{Kind: "notice", Text: note})
-}
-
 func (m model) submitUserInput(input string) (model, tea.Cmd) {
-	// 排队时保留原文。轮到它发送时再展开占位符，避免改动当前回合的草稿。
 	if m.streaming || m.compactingFG {
-		if strings.TrimSpace(input) != "" {
-			m.queuedInput = append(m.queuedInput, input)
-			m.broadcastQueued()
-			m.refreshViewport()
-		}
-		return m, nil
+		return m.enqueue(input)
 	}
 	// 暂存「原始输入」(含长文本粘贴占位符、未展开):专供打断后回填输入框,
 	// 必须保持占位符形态 —— 否则 190 行全文塞回 4000 上限的输入框会被截断、丢失。
@@ -1091,59 +758,8 @@ func (m model) submitUserInput(input string) (model, tea.Cmd) {
 		return m, cmd
 	}
 
-	// 懒创建新会话：启动时为了保留旧对话且避免开/关产生空目录，暂未落盘新目录；
-	// 在用户真正发出首条消息时才新建会话并同步当前工作模式与模型锁定。
-	if err := m.ensureNewConversation(); err != nil {
-		if m.input.Value() == "" {
-			m.input.SetValue(m.pendingInputOriginal)
-			m.input.CursorEnd()
-			m.syncInputHeight()
-		}
-		m.appendChat("System", fmt.Sprintf(T("session.new_failed"), err))
-		return m, nil
-	}
-
-	// 距上次请求 > 1h → 缓存大概率已凉,套用会话中预存的影子 checkpoint,缩小这轮的冷 prefill。
-	// 重启后首条消息与挂机回来共用此逻辑(统一在"发新一轮"判断,不在启动时)。
-	m.applyStaleShadow()
-
-	userMsg := m.buildUserMessage(input)
-	m.appendChat("You", input)
-	m.history = append(m.history, userMsg)
-	// 对话还没标题时,用首条用户输入当标题(给 /sessions 列表显示)。
-	// 设了新标题就立刻把会话列表推给 web,否则浏览器一直显示"未命名",要切回来才更新。
-	if m.maybeSetConvTitle(input) {
-		m.broadcastSessions()
-	}
-	m.broadcast(web.Event{Kind: "user_message", Text: input})
-	m.attachedImagePaths = nil
-
-	m.status = "thinking"
-	m.streaming = true
-	m.thinking = true
-
-	// 仪表盘:开计时,快照本轮输入字符数,输出归零
-	m.turnStartedAt = time.Now()
-	m.turnInputChars = sumHistoryChars(m.history)
-	m.turnOutputChars = 0
-	m.turnToolCalls = 0
-	m.activeTool = ""
-
-	m.refreshViewport()
-
-	// 每次新用户消息开始,角色重置回 flash;agent 内部 keyword router 决定本轮真实模型。
-	m.activeModelRole = "flash"
-	m.activeModelID = m.models.Flash.Model
-	if m.activeModelID == "" {
-		m.activeModelRole = "pro"
-		m.activeModelID = m.models.Pro.Model
-	}
-	// 上一轮的 plan 清空
-	m.plan = nil
-	m.planKind = ""
-
-	cmd := m.startChatTurn(input)
-	return m, tea.Batch(m.spinner.Tick, cmd)
+	cmd := m.send(app.Input{Text: input, Draft: m.pendingInputOriginal, Images: m.attachedImagePaths})
+	return m, cmd
 }
 
 func (m model) Init() tea.Cmd {
@@ -1154,15 +770,9 @@ func (m model) Init() tea.Cmd {
 	// 探测终端背景明暗:回应经 tea.BackgroundColorMsg 到 Update,据此切亮/暗主题(issue #163)。
 	cmds = append(cmds, tea.RequestBackgroundColor)
 
-	// 语义路由模型:后台补齐,不阻塞启动。没就绪就不做入口路由(起手一律 flash),
-	// 就绪后自动接上(见 router_cmd.go 的 startSemanticRouter)。
-	cmds = append(cmds, m.startSemanticRouter())
-	// 重启检测到前缀变化且历史够大时,在首请求前先跑一次缓存友好压缩。
-	if m.pendingCompactSys != "" {
-		cmds = append(cmds, m.restartCompactionCmd())
+	if m.updates != nil {
+		cmds = append(cmds, listen(m.updates))
 	}
-	// 视觉能力探测:每次启动对各模型重探一次(见 vision.go),结果经 visionCapMsg 回灌。
-	cmds = append(cmds, visionProbeCmds(m.models)...)
 	// 账户余额:仅 DeepSeek/Kimi 可凭 Key 查,其它回 "-"(见 balance.go)。
 	if cmd := balanceProbeCmd(m.models); cmd != nil {
 		cmds = append(cmds, cmd)
@@ -1170,9 +780,7 @@ func (m model) Init() tea.Cmd {
 	if cmd := ForceGraphemeCmd(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
-	// 启动即把控制态与已恢复的历史推进 hub 快照,晚连接的浏览器据此与 TUI 对齐。
-	m.broadcastControlState()
-	m.broadcastSessionLoaded()
+
 	return tea.Batch(cmds...)
 }
 
@@ -1189,108 +797,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
-	case turnEventMsg:
-		return m.updateTurn(msg)
-
-	case webInputMsg:
-		// 浏览器提交的输入,走和终端 Enter 完全相同的提交逻辑。
-		var cmd tea.Cmd
-		m, cmd = m.submitUserInput(msg.text)
-		return m, cmd
-
-	case webCompactMsg:
-		// 浏览器点"压缩会话":等价于 /compact。
-		return m, m.startManualCompaction()
-
-	case webMcpAddMsg:
-		// 浏览器添加 MCP server:落盘 + 后台连接,刷新工具集。
-		if err := mcp.AddServer(msg.cfg); err != nil {
-			m.appendChat("System", "添加 MCP 失败:"+err.Error())
-		} else {
-			m.appendChat("System", fmt.Sprintf("已添加 MCP server「%s」,正在连接…", msg.cfg.Name))
-			if m.mcpMgr != nil {
-				cfg := msg.cfg
-				go m.mcpMgr.Connect(cfg)
-			}
-		}
-		return m, nil
-
-	case webMcpDeleteMsg:
-		// 浏览器删除 MCP server:落盘删除 + 断连。
-		if _, err := mcp.DeleteServer(msg.name); err != nil {
-			m.appendChat("System", "删除 MCP 失败:"+err.Error())
-		} else {
-			m.appendChat("System", fmt.Sprintf("已删除 MCP server「%s」。", msg.name))
-			if m.mcpMgr != nil {
-				m.mcpMgr.Disconnect(msg.name)
-			}
-		}
-		return m, nil
-
-	case webNewSessionMsg:
-		// 浏览器点"新建会话":复用终端 /new 逻辑;loadCurrentConversation 会广播新会话态。
-		m.startNewConversation()
-		m.refreshViewport() // 确保终端侧立即重绘出新会话(含 session.new 欢迎行)
-		return m, nil
-
-	case webSwitchSessionMsg:
-		// 浏览器点会话列表:切到该 id;流式中拒绝(同终端)。
-		if !m.streaming && !m.compacting && m.session != nil {
-			if err := m.session.SwitchConversation(msg.id); err == nil {
-				m.loadCurrentConversation()
-			}
-		}
-		return m, nil
-
-	case webRenameSessionMsg:
-		if m.session != nil {
-			_ = m.session.RenameConversation(msg.id, msg.title)
-			m.broadcastSessions()
-		}
-		return m, nil
-
-	case webDeleteSessionMsg:
-		// 删会话:流式中拒绝。删的是当前会话则删后切回默认并重载。
-		// 失败必须回传提示(issue #141):默认会话(rootDir 老会话)不可删,
-		// 此前 web 路径静默吞掉错误 → 用户点删除无反应、无报错,以为"删不掉"。
-		if m.streaming || m.compacting {
-			m.broadcast(web.Event{Kind: "notice", Text: T("session.streaming")})
-		} else if m.session != nil {
-			wasCurrent := m.session.CurrentConversation() == msg.id
-			if err := m.session.DeleteConversation(msg.id); err != nil {
-				m.broadcast(web.Event{Kind: "notice", Text: T("session.delete.cant_default")})
-			} else if wasCurrent && !m.pendingNewConv {
-				m.loadCurrentConversation() // 内部广播 session_loaded + 控制态(含会话列表)
-			} else {
-				m.broadcastSessions()
-			}
-		}
-		return m, nil
-
-	case webSetModelMsg:
-		m.applyModelPin(msg.role) // 内部广播 routing
-		return m, nil
-
-	case webSetModeMsg:
-		m.applyMode(agent.AgentMode(msg.mode))
-		return m, nil
-
-	case webSetSandboxMsg:
-		// applySandboxMode 内部已广播 sandbox 态(off/native 即时,docker 拉完在 activate 时)。
-		return m, m.applySandboxMode(tools.SandboxMode(msg.mode))
-
-	case webSetWorkingModeMsg:
-		m.applyWorkingMode(agent.NormalizeWorkingMode(msg.mode)) // 内部广播 working_mode
-		return m, nil
-
-	case webSetLangMsg:
-		switch msg.lang {
-		case string(LangZH):
-			m.applyLang(LangZH)
-		case string(LangEN):
-			m.applyLang(LangEN)
-		}
-		return m, nil
+	case app.Update:
+		next, cmd := m.project(msg)
+		return next, tea.Batch(cmd, listen(m.updates))
 
 	case tea.BackgroundColorMsg:
 		// 终端背景明暗探测结果:切亮/暗主题。applyTheme 返回 false = 主题未变(且已初始化过),
@@ -2473,15 +1982,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if m.streaming || m.compactingFG {
 				// 流式中 / 压缩中:不打断,把这条排队,本轮(或压缩)结束后自动发送
-				// (见 queuedInput / StreamDoneMsg / compressionResultMsg)。压缩期间排队同样杜绝
+				// (见 queuedInput / StreamDoneMsg / 应用服务压缩事件)。压缩期间排队同样杜绝
 				// "新开 stream 与压缩截断 history 抢同一段"的竞态——安全和拒绝式一样,但不丢字、不硬挡。
 				// 只排文本;此刻挂着的图片留在 attachedImagePaths,由下一次真正提交时一并消费。
 				q := strings.TrimSpace(m.input.Value())
 				if q == "" {
 					return m, nil
 				}
-				m.queuedInput = append(m.queuedInput, q)
-				m.broadcastQueued() // 终端排队也同步到 web 的待发送区
+				m, _ = m.enqueue(q)
 				m.pushInputHistory(q)
 				m.input.SetValue("")
 				m.syncInputHeight()
@@ -2511,15 +2019,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.handleSetupModelsFetched(msg)
 		return m, nil
 
-	case visionCapMsg:
-		// 视觉能力探测回执:更新当前会话的能力表(立刻影响后续发图走 base64 还是 OCR)+ 覆盖缓存。
-		m.applyVisionCap(msg)
-		return m, nil
-
 	case balanceMsg:
 		// 余额查询回执:更新右栏「模型厂商」段展示的剩余金额,并广播给 web 端动态更新。
 		m.applyBalance(msg)
-		m.broadcast(web.Event{Kind: "balance", Text: m.balance})
+		m.publish("balance", m.balance)
 		return m, nil
 
 	case balanceSettleTickMsg:
@@ -2529,12 +2032,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, balanceProbeCmd(m.models)
-
-	case agent.VisionUnsupportedMsg:
-		// 运行时自愈:某模型实际拒绝图片(agent 已自动改 OCR 重发)→ 把它标记为无视觉、纠正缓存,
-		// 下次发图不再对它用 base64。
-		m.applyVisionCap(visionCapMsg{key: msg.Model + "@" + msg.BaseURL, vision: false})
-		return m, nil
 
 	case upgradeCheckResult:
 		// 后台升级检查回执:有错就静默忽略,有结果就跟当前版本比一下。
@@ -2708,13 +2205,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if appSideCursorBlink {
 			m.cursorBlinkOff = !m.cursorBlinkOff
 		}
-		// 顺带轮询代码图谱状态:后台异步变化(loading→ready),变了才广播给 web,保持与 TUI 对齐。
-		if m.hub != nil {
-			if cg := tools.CodeGraphStatus(); cg != m.lastCgStatus {
-				m.lastCgStatus = cg
-				m.broadcast(web.Event{Kind: "codegraph", Text: cg})
-			}
-		}
+
 		// workflow 运行中:子 agent 跑的过程没有 token 刷新,借这 600ms 心跳重画一次,
 		// 让步骤/阶段的耗时实时跳秒(其余情况不必,token 自带刷新)。
 		if m.streaming && m.plan != nil && !m.plan.allFinished() {
@@ -2766,19 +2257,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.compactingInTurn = true
 		return m, nil
 
-	case routerAssetMsg:
-		// 语义路由资产的最终状态。就绪不打扰用户(它只是个静默增强);
-		// 失败必须说一声 —— 关键词表已删除,语义是入口路由的唯一判据,它没起来就等于
-		// 完全不做自动路由。用户不知情的话只会觉得"复杂任务怎么老是用 flash 起手"。
-		if msg.status == router.StatusDownloadFailed || msg.status == router.StatusInitFailed {
-			note := fmt.Sprintf("语义模型%s，**入口自动路由未启用** —— 起手一律 flash，", msg.status) +
-				"由模型在执行中按需 SwitchModel 自行升到 pro,不影响正常使用。下次启动会重试。\n\n" +
-				"失败原因:" + msg.err
-			m.chatContent.Open(kindSystem, note)
-			m.refreshViewport()
-		}
-		return m, nil
-
 	case agent.OutputBudgetLowMsg:
 		// 上下文把输出预算挤没了:模型这轮很可能刚开口就停。夹取本身是静默的,
 		// 不出这一声,用户只看到"莫名其妙停下来、工具怎么调都失败"(issue #232)。
@@ -2789,7 +2267,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			"建议 /compact 手动压缩,或 /new 开一段新对话。", formatTokenCount(msg.Available))
 		m.chatContent.Open(kindSystem, "**输出预算告急**:"+note)
 		m.refreshViewport()
-		m.broadcast(web.Event{Kind: "notice", Text: "输出预算告急:" + note})
 		return m, nil
 
 	case agent.CompactFailedMsg:
@@ -2802,7 +2279,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		note := compactFailNote(msg.Reason, msg.Retrying)
 		m.chatContent.Open(kindSystem, "**自动压缩失败**:"+note)
 		m.refreshViewport()
-		m.broadcast(web.Event{Kind: "notice", Text: "自动压缩失败:" + note})
 		return m, nil
 
 	case agent.ContextReclaimedMsg:
@@ -2824,7 +2300,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			msg.Count, formatTokenCount(msg.Tokens))
 		m.chatContent.Open(kindSystem, "**"+note+"**")
 		m.refreshViewport()
-		m.broadcast(web.Event{Kind: "notice", Text: note})
 		return m, nil
 
 	case agent.CompactedMsg:
@@ -2841,17 +2316,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(msg.History) > 0 {
 			m.history = runner.ConversationMessages(msg.History)
 		}
-		m.compactGen++
-		m.shadowDonePct = 0
-		// A TUI shadow result already in flight may have landed before this event.
-		if m.session != nil {
-			m.session.ClearShadow()
-		}
+
 		// 状态栏刷新:msg.EstPromptTokens 是 agent 算好的"压缩后下一次请求有多大",用它把已经失效的
 		// 真实值(算的是被压掉的那份历史)降下来,状态栏立刻反映缩小后的上下文 —— 不降的话要等下一次
 		// 请求返回 usage,本轮被 ESC 中断就永远不降,用户只看到百分比不动,以为没压成功(issue #201)。
 		// 只降不升:估算口径比真实值偏低(不含图片渲染追加、消息结构开销),不能拿它顶替更大的真实值。
-		// 前缀已变,旧缓存命中数会让 cache% 失真(甚至 >100%),一并清零(同 compressionResultMsg)。
+		// 前缀已变,旧缓存命中数会让 cache% 失真(甚至 >100%),一并清零(同 应用服务压缩事件)。
 		if m.lastUsage != nil {
 			if msg.EstPromptTokens > 0 && msg.EstPromptTokens < m.lastUsage.PromptTokens {
 				m.lastUsage.PromptTokens = msg.EstPromptTokens
@@ -2860,11 +2330,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// 压缩痕迹:轮内自动压缩此前只在 Turns>0 时往 chat 打一行、且完全不广播给 web,
 		// 于是自动压缩常常悄无声息 —— 用户不知道上下文被动过,只能靠猜(issue #201)。
-		// 与会话级压缩(compressionResultMsg)对齐:chat 一行 + web notice,恒发。
+		// 与会话级压缩(应用服务压缩事件)对齐:chat 一行 + web notice,恒发。
 		note := compactDoneNote(true, msg.Turns)
 		m.chatContent.Open(kindSystem, "**"+note+"**")
 		m.refreshViewport()
-		m.broadcast(web.Event{Kind: "notice", Text: note})
 		return m, nil
 
 	case agent.ModelSwitchMsg:
@@ -2884,7 +2353,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.turn == nil {
 			return m, nil
 		}
-		m.plan = &planState{items: msg.Plans, phases: msg.Phases}
+		m.plan = &planState{items: slices.Clone(msg.Plans), phases: msg.Phases}
 		m.planKind = msg.Kind
 		// 不写 chatContent — plan 通过 refreshViewport 的 live overlay 实时渲染,
 		// 每次 TaskStatusMsg 自然刷新出新 checkbox。
@@ -2931,60 +2400,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 不再单独往 chat 里打一行,避免和底部"就绪/完成"指示重复。
 		m.refreshViewport()
 
-		// 显示区按字节预算自动裁剪 (chatLog.Append/Open 内部已调 trim),
-		// 这里无需额外动作 — 旧的 trimDisplayTurns 按"10 轮"裁的逻辑已被 chatLog 取代。
-
-		// 检查是否需要触发会话压缩:上下文用量达到 agent.CompactTriggerTokens(动态阈值)就压。
-		// ctxWin 同时供下面的影子热压判档。
-		ctxWin := m.compactCtxWin()
-		if m.session != nil && m.models.Pro.Model != "" && !m.compacting && m.lastPromptTokens() >= agent.CompactTriggerTokens(ctxWin) {
-			m.compacting = true
-			m.compactingFG = true // 前台阻塞:同手动 /compact,footer 转 spinner + 期间挡输入。子 agent 走 runSubAgent 不经此处,天然例外。
-			// 前台阻塞 + spinner;排队输入推迟到 compressionResultMsg(压缩完成后)再发。
-			return m, tea.Batch(m.compactCmd(false), m.spinner.Tick)
-		}
-
-		// 影子热压:上下文跨过 shadowPoints(30/45/60%)某档时,后台预算一份 checkpoint+cut 存盘
-		// (不改实时态、不阻塞用户)。仅供 >1h 冷重启用,省冷 prefill 全量历史;新覆盖旧;实时压缩落地会清掉它。
-		// 不用更低档位起步:那点 history < keepTarget(窗口 15%)必被 RunCompression 拒(白跑)。
-		var shadowCmd tea.Cmd
-		if m.session != nil && m.models.Pro.Model != "" && !m.compacting && !m.shadowing && ctxWin > 0 {
-			// 取"已达到的最高未做档位"一次触发(pct 一跳跨过多档时不逐格补,直接打最高那档)。
-			pct := m.lastPromptTokens() * 100 / ctxWin
-			next := 0
-			for _, p := range shadowPoints {
-				if p > m.shadowDonePct && p <= pct {
-					next = p
-				}
-			}
-			if next > 0 {
-				snapshot := append([]agent.ChatMessage(nil), m.history...)
-				_, lastModel, lastSys, lastTools := m.session.LoadPrefixSnapshot()
-				entry := m.entryForModel(lastModel)
-				gen := m.compactGen
-				m.shadowDonePct = next
-				m.shadowing = true
-				shadowCmd = func() tea.Msg {
-					cp, cut, _, err := agent.RunCompression(lastSys, lastTools, snapshot, entry, ctxWin)
-					return shadowResultMsg{checkpoint: cp, cut: cut, gen: gen, err: err}
-				}
-			}
-		}
-
-		// 本轮花了 token,余额变了:后台重探一次(仅 DeepSeek/Kimi 实际打接口,其它是 no-op)。
-		balCmd := balanceProbeCmd(m.models)
-		// 但供应商计费是滞后结算的,上面这次多半拿到的还是扣费前的数(issue #182:右栏比网页大、
-		// 显得「特别省钱」)。所以再挂一次 balanceSettleDelay 之后的重探来校准到真实值。
-		// balanceGen++ 即防抖:连续对话时每轮都重新挂钟,只有最后一轮那口钟会真的去查。
-		m.balanceGen++
-		settleCmd := balanceSettleCmd(m.balanceGen)
-
-		// 没触发实时压缩:有排队输入就发下一条;影子 Cmd(若有)并行后台跑,不阻塞用户。
-		if next, qcmd, ok := m.popQueuedInput(); ok {
-			return next, tea.Batch(shadowCmd, qcmd, balCmd, settleCmd)
-		}
-		return m, tea.Batch(shadowCmd, balCmd, settleCmd)
-
+		return m, nil
 	case agent.StreamErrMsg:
 		if m.turn == nil {
 			return m, nil
@@ -3001,10 +2417,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.askPending = false
 		m.turnElapsed = time.Since(m.turnStartedAt)
 		m.refreshViewport()
-		// 出错也把排队的下一条发出去(给它一次机会):瞬时错误下能继续,持续错误下级联有界、可 Esc 终止。
-		if next, qcmd, ok := m.popQueuedInput(); ok {
-			return next, qcmd
-		}
+
 		return m, nil
 
 	case skillSearchDoneMsg:
@@ -3036,134 +2449,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case compressionResultMsg:
-		m.compacting = false
-		m.compactingFG = false // 解除前台阻塞(成功/失败都解,spinner 随之停、输入恢复)
-		if msg.err != nil {
-			// 手动 /compact 压不动、但 reclaim 兜底减了负:用回收后的 history 替换,提示回收量而非报"跳过"。
-			// 过期保护(同正常压缩路径的 cutIdx 校验):reclaim 不改消息条数,回收后长度应与触发时的
-			// m.history 相等;若期间 history 被别的路径(轮末压缩/新消息)改动到长度不符,说明这个
-			// snapshot 已过期,丢弃它、退回普通"跳过"提示,避免用旧快照覆盖更新的 history。
-			if msg.reclaimedCount > 0 && len(msg.reclaimedHistory) == len(m.history) {
-				m.history = msg.reclaimedHistory
-				est := m.estimatePromptTokens()
-				if m.lastUsage != nil && est > 0 && est < m.lastUsage.PromptTokens {
-					m.lastUsage.PromptTokens = est // 回收后上下文变小,把过期的真实值降下来
-					m.lastUsage.PromptCacheHitTokens = 0
-				}
-				if m.session != nil {
-					_ = m.session.SaveGob("history.gob", m.history)
-				}
-				// 带上真实原因,别预设成"轮数不足":这个分支对任何压缩失败都会走到,
-				// 而轮数按 user|assistant 计之后"轮数不足"已很少出现,剩下多是"历史不足 N% 窗口"或摘要超时。
-				note := fmt.Sprintf("无法压缩(%s),已改回收 %d 处旧工具输出（约 %s tok）",
-					msg.err.Error(), msg.reclaimedCount, formatTokenCount(msg.reclaimedFreed))
-				m.chatContent.Open(kindSystem, "**"+note+"**")
-				m.refreshViewport()
-				m.broadcast(web.Event{Kind: "notice", Text: note})
-				if next, qcmd, ok := m.popQueuedInput(); ok {
-					return next, qcmd
-				}
-				return m, nil
-			}
-			// 后台自动触发(70%/重启/空闲)失败静默 —— 不往聊天区打扰用户,下次触发会重试。
-			// 但 /compact 是用户主动发起的,压不动(历史太小/轮数不足)要明确告知,否则像没反应。
-			if msg.manual {
-				m.chatContent.Open(kindSystem, "**压缩跳过**:"+msg.err.Error())
-				m.refreshViewport()
-				m.broadcast(web.Event{Kind: "notice", Text: "压缩跳过:" + msg.err.Error()})
-			}
-			// 压缩失败也别把排队消息卡住,照常发出下一条。
-			if next, qcmd, ok := m.popQueuedInput(); ok {
-				return next, qcmd
-			}
-			return m, nil
-		}
-		// 兜底:cutIdx 基于触发时的快照算;若期间 history 已被(另一次压缩/新消息/undo/切会话)
-		// 改动到比 cutIdx 短,直接丢弃这个过期结果,避免切片越界 panic。
-		//
-		// 手动 /compact 走到这里必须出声:用户刚敲了命令、看着 spinner 转完,历史和右栏的占用
-		// 却纹丝不动 —— 静默丢弃与"压缩没生效"从表现上完全无法区分,只能干瞪眼(issue #232)。
-		// 自动触发仍保持静默(下次触发会重试,不打扰用户)。
-		if msg.cutIdx < 0 || msg.cutIdx > len(m.history) {
-			if msg.manual {
-				const note = "压缩结果已过期(期间历史被改动),本次跳过 —— 可再敲一次 /compact"
-				m.chatContent.Open(kindSystem, "**"+note+"**")
-				m.refreshViewport()
-				m.broadcast(web.Event{Kind: "notice", Text: note})
-			}
-			if next, qcmd, ok := m.popQueuedInput(); ok {
-				return next, qcmd
-			}
-			return m, nil
-		}
-		// 摘要进 m.summary(每轮注入 system prompt 尾部),不再作为 history 消息;
-		// history 只截断保留尾部。
-		if m.session != nil {
-			if err := m.session.SaveSummary(msg.summary); err != nil {
-				m.reportSummaryError(err)
-				if next, cmd, ok := m.popQueuedInput(); ok {
-					return next, cmd
-				}
-				return m, nil
-			}
-		}
-		m.summary = msg.summary
-		// 压缩点重建系统提示词(缓存本就会 miss),顺势刷新 AGENTS.md 快照:会话中途写入的偏好在此生效。
-		agent.RefreshPreferences(m.workspace)
-		m.history = agent.CutHistory(m.history, msg.cutIdx) // 保留段不以 user 开头时,补回用户任务原文
-
-		// 锁定态:压缩可能把 /model 锁定提示对压掉,在截断后历史最前重注一对,
-		// 让模型压缩后仍知道锁的是哪个模型(锁本身靠 m.modelPin,不依赖这对消息)。
-		if m.modelPin == tools.RoleFlash || m.modelPin == tools.RolePro {
-			lockPair := []agent.ChatMessage{
-				{Role: "user", Content: "/model " + m.modelPin},
-				{Role: "assistant", Content: lockedModelMsg(m.modelPin)},
-			}
-			m.history = append(lockPair, m.history...)
-		}
-
-		// 实时压缩落地:实时态(summary + 截断 history)已是更新更全的 checkpoint+tail,影子作废。
-		// 清掉影子、代数 +1(丢弃期间在飞的过期影子结果)、影子档位归零(history 重新长起再积累)。
-		m.compactGen++
-		m.shadowDonePct = 0
-		// 压缩后 history 已截断,写回 gob 保持下轮启动一致性
-		if m.session != nil {
-			m.session.ClearShadow()
-			_ = m.session.SaveGob("history.gob", m.history)
-		}
-
-		// 状态栏 prompt 直接读 m.lastUsage.PromptTokens(上轮真实 API 返回值),压缩截断 history
-		// 后它仍是压缩前的大数,直到下一轮请求才更新 —— 视觉上像"压了但没动"。这里压缩成功后
-		// 立即用本地估算重算下一次 prompt 的量级写回,状态栏即时反映缩小后的上下文。
-		// 前缀已变,下一轮缓存命中未知,旧 hit 数会让 cache% 失真(甚至 >100%),一并清零。
-		if m.lastUsage != nil {
-			m.lastUsage.PromptTokens = m.estimatePromptTokens()
-			m.lastUsage.PromptCacheHitTokens = 0
-		}
-
-		note := compactDoneNote(false, msg.compressedTurns)
-		m.chatContent.Open(kindSystem, "**"+note+"**")
-		m.refreshViewport()
-		m.broadcast(web.Event{Kind: "notice", Text: note})
-		// 压缩完成,现在在更小的上下文上发出排队的下一条(StreamDoneMsg 把它推迟到了这里)。
-		if next, qcmd, ok := m.popQueuedInput(); ok {
-			return next, qcmd
-		}
-		return m, nil
-
-	case shadowResultMsg:
-		// 影子热压回来:只存盘、绝不动实时态(m.history/m.summary/system prompt 都不碰)。
-		m.shadowing = false
-		// 失败,或期间发生过实时压缩(gen 变了 → 影子 cut 已对不上、且实时态已更优)→ 丢弃不存。
-		if msg.err != nil || msg.gen != m.compactGen {
-			return m, nil
-		}
-		// cut 落在当前 history 内(history 只追加未截断时恒成立;防御性再判)→ 存为影子。
-		if msg.cut > 0 && msg.cut <= len(m.history) && m.session != nil {
-			m.session.SaveShadow(msg.checkpoint, msg.cut)
-		}
-		return m, nil
 	}
 
 	beforeVal := m.input.Value()
@@ -3561,22 +2846,12 @@ func (m *model) undoLastTurn() {
 		m.appendChat("System", T("undo.streaming"))
 		return
 	}
-	last := -1
-	for i := len(m.history) - 1; i >= 0; i-- {
-		if m.history[i].Role == "user" {
-			last = i
-			break
-		}
-	}
-	if last < 0 {
-		m.appendChat("System", T("undo.nothing"))
+	undone, err := m.service.Undo()
+	if err != nil {
+		m.appendChat("System", err.Error())
 		return
 	}
-	undone := m.history[last].Content
-	m.history = m.history[:last]
-	if m.session != nil && !m.pendingNewConv {
-		_ = m.session.SaveGob("history.gob", m.history)
-	}
+	m.syncState(m.service.Snapshot())
 	// 显示重建:清空后按截断后的 history 重放,再叠一行撤销提示。
 	m.chatContent.Reset()
 	rebuildChatFromHistory(m.chatContent, m.history)
@@ -3591,14 +2866,13 @@ func (m *model) undoLastTurn() {
 
 // activateDockerSandbox 正式切到 docker 沙箱:设模式 + 记忆 + 提示。镜像已就绪后调用。
 func (m *model) activateDockerSandbox(image string) {
-	tools.SetSandboxMode(tools.SandboxDocker)
-	metaUpdate(func(mm *meta) {
-		mm.Sandbox = string(tools.SandboxDocker)
-		mm.SandboxDockerImage = image
-	})
+	if !m.control("sandbox", string(tools.SandboxDocker)) {
+		return
+	}
+
 	m.invalidateBanner()
 	m.appendChat("assistant", fmt.Sprintf(T("sandbox.switched_docker"), image))
-	m.broadcast(web.Event{Kind: "sandbox", Text: string(tools.SandboxDocker)})
+
 }
 
 // handleWorkingModeCommand 处理 /working-mode [kp|openspec|sp]:
@@ -3633,16 +2907,12 @@ func (m *model) handleSessionRenameCommand(input string) tea.Cmd {
 		m.appendChat("assistant", T("session.rename.usage"))
 		return nil
 	}
-	if m.session != nil {
-		if err := m.ensureNewConversation(); err != nil {
-			m.appendChat("System", fmt.Sprintf(T("session.new_failed"), err))
-			return nil
-		}
-		if err := m.session.RenameConversation(m.session.CurrentConversation(), rest); err != nil {
+	if m.service != nil {
+		if err := m.service.Rename("", rest); err != nil {
 			m.appendChat("System", err.Error())
 			return nil
 		}
-		m.broadcastSessions()
+		m.syncState(m.service.Snapshot())
 		m.appendChat("System", fmt.Sprintf(T("session.renamed"), rest))
 	}
 	return nil
@@ -3670,15 +2940,9 @@ func (m *model) submitSessionDelete() {
 		return
 	}
 	target := m.sessionConvs[m.sessionListIdx]
-	wasCurrent := target.Active
-	if err := m.session.DeleteConversation(target.ID); err != nil {
-		m.appendChat("System", T("session.delete.cant_default"))
+	if err := m.service.Delete(target.ID); err != nil {
+		m.appendChat("System", err.Error())
 		return
-	}
-	if wasCurrent && !m.pendingNewConv {
-		m.loadCurrentConversation() // DeleteConversation 已切回默认,重载并广播
-	} else {
-		m.broadcastSessions()
 	}
 	title := target.Title
 	if title == "" {
@@ -3707,12 +2971,12 @@ func workingModeIndex(mode agent.WorkingMode) int {
 // applyWorkingMode 切换工作模式、写进当前 session,给一条提示,并广播给 web。
 // 终端命令 / 弹窗 / web 按钮共用此入口,故两边状态对齐。
 func (m *model) applyWorkingMode(mode agent.WorkingMode) {
-	m.workingMode = mode
-	if m.session != nil && !m.pendingNewConv {
-		m.session.SaveWorkingMode(string(mode))
+	if !m.control("working_mode", string(mode)) {
+		return
 	}
+	m.workingMode = mode
 	m.appendChat("assistant", fmt.Sprintf(T("workingmode.switched"), mode))
-	m.broadcast(web.Event{Kind: "working_mode", Text: string(mode)})
+
 }
 
 // handleSandboxCommand 处理 /sandbox [off|native|docker [image]]:
@@ -3739,7 +3003,10 @@ func (m *model) handleSandboxCommand(input string) tea.Cmd {
 		return m.applySandboxMode(tools.SandboxNative)
 	case "docker":
 		if len(fields) >= 2 { // /sandbox docker <image>
-			tools.SetSandboxDockerImage(fields[1])
+			if err := m.service.SetDockerImage(fields[1]); err != nil {
+				m.appendChat("System", err.Error())
+				return nil
+			}
 		}
 		return m.applySandboxMode(tools.SandboxDocker)
 	default:
@@ -3777,21 +3044,23 @@ func (m *model) openSandboxModal() {
 func (m *model) applySandboxMode(mode tools.SandboxMode) tea.Cmd {
 	switch mode {
 	case tools.SandboxOff:
-		tools.SetSandboxMode(tools.SandboxOff)
-		metaUpdate(func(mm *meta) { mm.Sandbox = string(tools.SandboxOff) })
+		if !m.control("sandbox", string(mode)) {
+			return nil
+		}
 		m.invalidateBanner()
 		m.appendChat("assistant", T("sandbox.switched_off"))
-		m.broadcast(web.Event{Kind: "sandbox", Text: string(tools.SandboxOff)})
+
 	case tools.SandboxNative:
-		tools.SetSandboxMode(tools.SandboxNative)
-		metaUpdate(func(mm *meta) { mm.Sandbox = string(tools.SandboxNative) })
+		if !m.control("sandbox", string(mode)) {
+			return nil
+		}
 		m.invalidateBanner()
 		if tools.NativeIsolationActive() {
 			m.appendChat("assistant", T("sandbox.switched_native_os"))
 		} else {
 			m.appendChat("assistant", T("sandbox.switched_native_soft"))
 		}
-		m.broadcast(web.Event{Kind: "sandbox", Text: string(tools.SandboxNative)})
+
 	case tools.SandboxDocker:
 		if err := tools.DockerAvailable(); err != nil {
 			m.appendChat("System", fmt.Sprintf(T("sandbox.docker_unavailable"), err))
@@ -3852,38 +3121,16 @@ func (m *model) openModelModal() {
 // 锁定提示(让模型从上下文知道当前锁的是哪个),auto 恢复语义路由。
 // 锁的强制力在 StartStream(forceRole)+SwitchModel 闸门,不依赖这对消息。
 func (m *model) applyModelPin(arg string) {
-	switch arg {
-	case "auto":
-		m.modelPin = "auto"
-		// auto 起手走 flash,状态区先反映 flash;下一轮按 ModelSwitchMsg 再校正。
-		m.setActiveModel(tools.RoleFlash)
-		m.invalidateBanner()
-		msg := T("model.unlocked")
-		m.history = append(m.history, agent.ChatMessage{Role: "assistant", Content: msg})
-		m.appendChat("assistant", msg)
-		if m.session != nil && !m.pendingNewConv {
-			_ = m.session.Append("assistant", msg)
-		}
-	case tools.RoleFlash, tools.RolePro:
-		m.modelPin = arg
-		m.setActiveModel(arg) // 状态区即时切到锁定的模型
-		m.invalidateBanner()
-		m.appendModelLockPair(arg)
-	default:
+	if !m.control("routing", arg) {
 		return
 	}
-	// 持久化到**当前子会话**的 state.json(issue #43:/new 各记各的,/sessions 切换时恢复)。
-	// auto 也写,覆盖旧的 flash/pro 锁定。pendingNewConv 期间等首条消息建好新会话后再落盘。
-	if m.session != nil && !m.pendingNewConv {
-		m.session.SaveModelPin(m.modelPin)
+	m.restoreModelPin(arg)
+	m.invalidateBanner()
+	if arg == "auto" {
+		m.appendChat("assistant", T("model.unlocked"))
+	} else {
+		m.appendChat("assistant", lockedModelMsg(arg))
 	}
-	// 再记进 meta.json 当全局默认,供之后新开的会话起手用(restoreModelPin 的空 pin 回落)。
-	// 只在真的变了时写 + 提示一次:同一个选择反复敲不该每次都刷一行系统消息。
-	if modelPinDefault() != m.modelPin {
-		metaUpdate(func(mm *meta) { mm.ModelPin = m.modelPin })
-		m.appendChat("System", fmt.Sprintf(T("model.pin.global"), m.modelPin))
-	}
-	m.broadcast(web.Event{Kind: "routing", Text: m.modelPin})
 }
 
 // restoreModelPin 把从 session 读出的 /model 选择应用到内存(不写盘、不插提示对)。
@@ -3922,49 +3169,8 @@ func (m *model) setActiveModel(role string) {
 	}
 }
 
-// appendModelLockPair 写入一对锁定提示(user: /model X + assistant: 已锁定 X),
-// 同步进 history(LLM 上下文)、聊天显示、session。压缩后由 compressionResultMsg 重注。
-func (m *model) appendModelLockPair(role string) {
-	userMsg := "/model " + role
-	botMsg := lockedModelMsg(role)
-	m.history = append(m.history,
-		agent.ChatMessage{Role: "user", Content: userMsg},
-		agent.ChatMessage{Role: "assistant", Content: botMsg},
-	)
-	m.appendChat("user", userMsg)
-	m.appendChat("assistant", botMsg)
-	if m.session != nil && !m.pendingNewConv {
-		_ = m.session.Append("user", userMsg)
-		_ = m.session.Append("assistant", botMsg)
-	}
-}
-
-// lockedModelMsg 返回"已锁定 X 模型"的提示文案。
 func lockedModelMsg(role string) string {
 	return fmt.Sprintf(T("model.locked"), role)
-}
-
-// compactCmd 构造一次"压缩 history → checkpoint"的后台 Cmd —— 手动 /compact 与自动 80% 触发共用。
-// 拍 history 快照、复刻上次实际发送的 model/system/tools(命中热缓存);manual 供结果处理区分
-// (失败时是否提示用户)。调用方负责置 m.compacting/m.compactingFG 与启动 spinner。
-func (m model) compactCmd(manual bool) tea.Cmd {
-	ctxWin := m.compactCtxWin()
-	snapshot := append([]agent.ChatMessage(nil), m.history...)
-	_, lastModel, lastSys, lastTools := m.session.LoadPrefixSnapshot()
-	entry := m.entryForModel(lastModel)
-	return func() tea.Msg {
-		summary, cutIdx, turns, err := agent.RunCompression(lastSys, lastTools, snapshot, entry, ctxWin)
-		// 手动 /compact 压不动(轮数不足/历史太短)→ 退而回收工具输出,别让用户白按一次。
-		// reclaim 就地改 snapshot(不改条数),有回收就把结果带回,由 compressionResultMsg 应用。
-		// 只在 manual 时兜底:后台自动触发的压缩失败,轮内 reclaim 自会在流式循环里处理。
-		if err != nil && manual {
-			if n, freed := agent.ReclaimToolOutputs(snapshot, ctxWin); n > 0 {
-				return compressionResultMsg{err: err, manual: manual,
-					reclaimedCount: n, reclaimedFreed: freed, reclaimedHistory: snapshot}
-			}
-		}
-		return compressionResultMsg{summary: summary, cutIdx: cutIdx, compressedTurns: turns, err: err, manual: manual}
-	}
 }
 
 // inInputArea 判断鼠标坐标是否落在输入区（活动行 + 上细线 + textarea + 下细线），
@@ -4055,33 +3261,14 @@ func compactDoneNote(auto bool, turns int) string {
 	return head + "（摘要已更新）"
 }
 
-// startManualCompaction 处理 /compact:手动触发会话压缩,按 agent.CompactKeepTokens 保留尾部。
-// 与自动 80% 触发(StreamDoneMsg 里)走同一套 compactCmd + compressionResultMsg 流程,
-// 区别只在于不看 token 阈值——用户敲了就压。压不动(历史太小)由 RunCompression 返回 err,
-// 经 manual 标记在结果处理处反馈给用户。
 func (m *model) startManualCompaction() tea.Cmd {
-	if m.streaming {
-		note := T("compact.busy")
-		m.appendChat("System", note)
-		m.broadcast(web.Event{Kind: "notice", Text: note})
+	if err := m.service.Compact(); err != nil {
+		m.appendChat("System", err.Error())
 		return nil
 	}
-	if m.session == nil || m.pendingNewConv || m.models.Pro.Model == "" {
-		m.appendChat("System", "无可用会话或 Pro 模型,无法压缩")
-		return nil
-	}
-	if m.compacting {
-		m.appendChat("System", "压缩正在进行中,请稍候")
-		return nil
-	}
-	m.compacting = true
-	m.compactingFG = true // 前台阻塞:footer 转 spinner、期间挡输入(compressionResultMsg 里清)
-	m.appendChat("System", "正在压缩会话历史…")
-	// 启动 spinner tick,让 footer 的「压缩中…」动起来(TickMsg 处理处会在 compactingFG 时续 tick)。
-	return tea.Batch(m.compactCmd(true), m.spinner.Tick)
+	m.compacting, m.compactingFG = true, true
+	return m.spinner.Tick
 }
-
-// === Skill 辅助 ===
 
 // skillsListMessage 给 /skills slash 命令的输出。
 // 列出当前两个目录里所有 skill,显示 scope / name / description / 路径。
@@ -4150,87 +3337,27 @@ func (m *model) handleWorkflowCommand(input string) tea.Cmd {
 		m.appendChat("assistant", m.workflowsListMessage())
 		return nil
 	}
-	name := fields[1]
-	args := parseWorkflowArgs(fields[2:])
-	return m.startWorkflowTurn(input, name, args)
+	return m.submitWorkflow(input)
 }
 
-// handleUltracodeCommand 处理 /ultracode <描述>:起一个普通回合,让模型按 creating-workflows 技能
-// 为该需求创建并保存一个 workflow(对齐 Claude Code 的 ultracode)。之后用 /workflow <名字> 运行。
 func (m *model) handleUltracodeCommand(input string) tea.Cmd {
-	fields := strings.Fields(strings.TrimSpace(input))
-	desc := strings.TrimSpace(strings.Join(fields[1:], " "))
-	if desc == "" {
-		m.appendChat("System", "用法:/ultracode <描述>(据此生成并保存一个 workflow,之后用 /workflow <名字> 运行)")
+	if len(strings.Fields(input)) < 2 {
+		m.appendChat("System", "用法:/ultracode <描述>")
 		return nil
 	}
-	prompt := "使用 `creating-workflows` 技能,为下面的需求创建一个 workflow:取一个合适的 kebab-case 名字," +
-		"调用 Workflow 工具(action=create)保存。创建完成后,用一句话告诉我 workflow 名字以及用 `/workflow <名字>` 运行。\n\n需求:" + desc
-	nm, cmd := m.submitUserInput(prompt)
-	*m = nm
-	return cmd
+	return m.submitWorkflow(input)
 }
 
-// parseWorkflowArgs 把 ["k=v", "a=b"] 解析成 map;若只有一个无 = 的 token,则原样作为字符串 args。
-func parseWorkflowArgs(toks []string) any {
-	if len(toks) == 0 {
-		return nil
-	}
-	if len(toks) == 1 && !strings.Contains(toks[0], "=") {
-		return toks[0]
-	}
-	out := map[string]string{}
-	for _, t := range toks {
-		if i := strings.IndexByte(t, '='); i > 0 {
-			out[t[:i]] = t[i+1:]
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-// startWorkflowTurn 加载并运行一个 workflow,作为一个普通助手回合(复用流式 + 落盘)。
-func (m *model) startWorkflowTurn(rawInput, name string, args any) tea.Cmd {
-	if m.streaming || m.compactingFG {
-		m.appendChat("System", "正忙,稍后再运行 workflow")
-		return nil
-	}
-	script, err := m.workflowLoader.Load(name)
+func (m *model) submitWorkflow(input string) tea.Cmd {
+	in, err := m.runtime.WorkflowInput(input)
 	if err != nil {
-		m.appendChat("System", "加载 workflow 失败:"+err.Error())
+		m.appendChat("System", err.Error())
 		return nil
 	}
-	if err := m.ensureNewConversation(); err != nil {
-		m.appendChat("System", fmt.Sprintf(T("session.new_failed"), err))
-		return nil
-	}
-
-	cmdText := strings.TrimSpace(rawInput)
-	m.appendChat("You", cmdText)
-	m.history = append(m.history, m.buildUserMessage(cmdText))
-	if m.maybeSetConvTitle(cmdText) {
-		m.broadcastSessions()
-	}
-	m.broadcast(web.Event{Kind: "user_message", Text: cmdText})
-
-	m.plan = nil
-	m.planKind = ""
-	m.status = "thinking"
-	m.streaming = true
-	m.thinking = true
-	m.turnStartedAt = time.Now()
-	m.turnInputChars = sumHistoryChars(m.history)
-	m.turnOutputChars = 0
-	m.turnToolCalls = 0
-	m.activeTool = ""
-
-	return tea.Batch(m.spinner.Tick, m.runWorkflow(cmdText, script, args))
+	in.Draft = input
+	return m.send(in)
 }
 
-// collectSelectionText 从当前显示的渲染内容里抠出选区文本,用于 mouse-release 时写入剪贴板。
-// 走跟 refreshViewport 同源的 renderChatBaseContent — 行号跟用户在屏幕上看到的一一对应。
 func (m *model) collectSelectionText() string {
 	w := m.chatViewport.Width()
 	if w <= 0 {

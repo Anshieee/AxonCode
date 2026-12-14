@@ -1,0 +1,140 @@
+package app
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"axoncode/agent"
+	"axoncode/mcp"
+	"axoncode/runner"
+	"axoncode/session"
+	"axoncode/skill"
+	"axoncode/tools"
+	"axoncode/workflow"
+)
+
+type Workspace struct {
+	StartupNotes []string
+	*Service
+	Root      string
+	Models    agent.ModelConfig
+	Session   *session.Manager
+	MCP       *mcp.Manager
+	Skills    *skill.Loader
+	Catalog   string
+	Workflows *workflow.Loader
+	Orphaned  []session.OrphanRemoval
+}
+
+func Open(models agent.ModelConfig) (*Workspace, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	// 当前 workspace 的会话持久化。建/打开 ~/.axoncode/sessions/{sha1(wd)[:16]}/。
+	sess, err := session.New(wd)
+	if err != nil {
+		return nil, err
+	}
+	tools.SetMemorySession(sess)
+	orphaned := session.CleanupOrphaned(sess.SessionID())
+	// Skill 加载器:多来源发现(兼容 Claude Code / opencode / cursor / agents 生态)。
+	// workspace 优先于 global,同名覆盖。任一目录不存在不报错。
+	// 用户没建任何 skill 时 catalog 为空,system prompt 不挂"Available Skills"段。
+	home, _ := os.UserHomeDir()
+	skill.CleanupExtractedBuiltins(home) // 一次性清掉旧版解压到 ~/.axoncode/skills 的内置副本(现改为从 embed 加载)
+	loader, skillCatalog := prepareTools(wd, home, models)
+	// workflow:.axoncode/workflows/*.js(项目级覆盖全局),/workflow 命令加载执行。
+	wfProjectDirs, wfGlobalDirs := workflow.DefaultDirs(wd, home)
+	workflowLoader := workflow.New(wfProjectDirs, wfGlobalDirs)
+
+	// 沙箱:绑定 workspace(docker 挂载用)+ 恢复上次模式/镜像。docker 模式下首条命令惰性起容器;
+	// 若彼时 docker 不可用,EnsureDockerContainer 会给清晰错误,用户可 /sandbox native 切回。
+	tools.SetSandboxWorkspace(wd)
+	if mm := Settings(); mm.SandboxDockerImage != "" {
+		tools.SetSandboxDockerImage(mm.SandboxDockerImage)
+	}
+	switch Settings().Sandbox {
+	case string(tools.SandboxDocker):
+		tools.SetSandboxMode(tools.SandboxDocker)
+	case string(tools.SandboxOff):
+		tools.SetSandboxMode(tools.SandboxOff)
+	} // 其余(空 / native)走默认 native,无需设置
+
+	// MCP:后台连接 ~/.axoncode/mcp.json 里配置的 server,连上后把它们的工具注入给 LLM。
+	// 失败只记状态、不影响启动;没配置则什么都不做。
+	mcpMgr := mcp.NewManager()
+	mcpMgr.ConnectAll()
+
+	go tools.SweepPasteCache(7 * 24 * time.Hour)
+	h, _ := runner.LoadHistory(sess)
+	pending := len(h) > 0 || sess.LoadSummary() != ""
+	if pending && sess.ConvTitle() == "" {
+		for _, msg := range h {
+			if msg.Role == "user" && strings.TrimSpace(msg.Content) != "" {
+				r := []rune(strings.TrimSpace(msg.Content))
+				sess.SetConvTitle(string(r[:min(40, len(r))]))
+				break
+			}
+		}
+	}
+	pin := ModelPinDefault()
+	if pin == "flash" && models.Flash.Model == "" || pin == "pro" && models.Pro.Model == "" {
+		pin = "auto"
+	}
+	for _, entry := range []*agent.ModelEntry{&models.Flash, &models.Pro} {
+		if c, ok := Settings().ModelCaps[entry.Model+"@"+entry.BaseURL]; ok {
+			entry.Vision = c.Vision
+		}
+	}
+	svc := New(runner.Request{Models: models, Workspace: wd, SkillCatalog: skillCatalog, Session: sess, ForceRole: pin}, true, pending)
+	return &Workspace{Service: svc, Root: wd, Session: sess, Models: models, Skills: loader, Catalog: skillCatalog, Workflows: workflowLoader, MCP: mcpMgr, Orphaned: orphaned}, nil
+}
+
+func (w *Workspace) Close() {
+	w.Service.Close()
+	tools.StopSandboxContainer()
+}
+
+func (w *Workspace) AddMCP(cfg mcp.ServerConfig) error {
+	if err := mcp.AddServer(cfg); err != nil {
+		return err
+	}
+	go w.MCP.Connect(cfg)
+	return nil
+}
+
+func (w *Workspace) DeleteMCP(name string) error {
+	if _, err := mcp.DeleteServer(name); err != nil {
+		return err
+	}
+	w.MCP.Disconnect(name)
+	return nil
+}
+
+func prepareTools(wd, home string, models agent.ModelConfig) (*skill.Loader, string) {
+	workspaceSkillDirs := []string{
+		filepath.Join(wd, ".axoncode", "skills"),
+	}
+	globalSkillDirs := []string{
+		filepath.Join(home, ".agents", "skills"),
+		filepath.Join(home, ".claude", "skills"),
+		filepath.Join(home, ".axoncode", "skills"),
+	}
+	loader := skill.New(workspaceSkillDirs, globalSkillDirs)
+	tools.SetSkillLoader(loader)
+	skillCatalog := skill.Catalog(loader)
+
+	// 代码图谱:绑定到当前 workspace 根,懒构建(首次 CodeGraph 调用时才遍历解析)。
+	tools.SetCodeGraphRoot(wd)
+
+	// 单次 Write 的 content 上限:按上下文窗口自适应算出来注入工具层(见 agent.WriteContentLimitFor)。
+	// 大写入的参数进了 assistant.tool_calls 就压不掉也回收不了(compact 保护最近 2 轮、reclaim 只管
+	// role=tool 的输出),小窗口模型单条就能顶爆,所以只能在源头挡。换模型(窗口变了)时要重设。
+	tools.SetWriteContentLimit(agent.WriteContentLimitFor(models))
+
+	agent.RefreshPreferences(wd)
+	return loader, skillCatalog
+}

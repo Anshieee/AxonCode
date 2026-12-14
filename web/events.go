@@ -4,6 +4,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"axoncode/agent"
 	"axoncode/runner"
@@ -103,6 +104,14 @@ func (h *Hub) ObserveTurn(event runner.Event) {
 
 func toWebEvent(msg agent.Event) (Event, bool) {
 	switch m := msg.(type) {
+	case agent.OutputBudgetLowMsg:
+		return Event{Kind: "notice", Text: fmt.Sprintf("本轮可用输出仅剩约 %d tok", m.Available)}, true
+	case agent.CompactFailedMsg:
+		return Event{Kind: "notice", Text: "自动压缩失败:" + m.Reason}, true
+	case agent.CompactedMsg:
+		return Event{Kind: "notice", Text: fmt.Sprintf("已自动压缩 %d 轮对话", m.Turns)}, true
+	case agent.ContextReclaimedMsg:
+		return Event{Kind: "notice", Text: fmt.Sprintf("已回收 %d 处旧工具输出", m.Count)}, true
 	case agent.TokenMsg:
 		return Event{Kind: "token", Text: string(m)}, m != ""
 	case agent.ReasoningTokenMsg:
@@ -151,7 +160,7 @@ func toPlanNodes(items []agent.PlanItem) []PlanNode {
 			Title:     it.Title,
 			Model:     it.Model,
 			Status:    st,
-			DependsOn: it.DependsOn,
+			DependsOn: it.DependsOn, Summary: it.Summary,
 		})
 	}
 	return out

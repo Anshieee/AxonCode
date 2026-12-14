@@ -96,6 +96,14 @@ axoncode               # 进入交互式 TUI
 | Skill        | 放到 `<工作区>/.axoncode/skills/`，或复用 `~/.claude/skills/` 等已有目录。                                                                                                                                                                                       |
 | MCP          | TUI 内 `/mcp-add` 添加，`/mcp-list` 查看。                                                                                                                                                                                                                    |
 
+## 独立 Web 模式
+
+配置好 `~/.axoncode/model.yaml` 后，在项目目录执行 `axoncode web`。用浏览器打开打印的带令牌地址，按 Ctrl+C 停止服务。默认监听本机随机端口，沿用 `~/.axoncode/meta.json` 的 `web_host` 和 `web_port`。访问地址允许操控本地工具，请勿公开分享。重启后可以从会话列表切回之前的对话。
+
+直接执行 `axoncode` 仍启动终端和已启用的 Web 面板，两端共享同一任务队列、审批和会话。退出终端会关闭该进程。需要在无终端界面的环境运行时，使用独立 Web 模式。`exec` 使用独立的一次性任务，不接管其他进程的会话。
+
+默认构建 `go build -o axoncode.exe .` 仍包含全部入口。开发时可用 `go build -tags no_tui .` 排除终端或 `go build -tags no_web .` 排除 Web，同时指定 `-tags no_tui,no_web` 可验证命令行独立构建。
+
 ## ⚡ 非交互执行（`axoncode exec`）
 
 不想进全屏 TUI、想把 axoncode 塞进脚本时,用 `axoncode exec "<任务>"`:跑完把结果直接打到终端(stdout)再退出,只输出结果、不显示中间过程。

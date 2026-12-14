@@ -1,16 +1,19 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+
 	"axoncode/agent"
+	"axoncode/app"
 	"axoncode/cli"
 	"axoncode/codegraph"
 	"axoncode/config"
 	"axoncode/tools"
-	"axoncode/tui"
-	"fmt"
-	"io"
-	"os"
-	"strings"
 )
 
 // 由 goreleaser 在 build 时通过 -ldflags "-X main.version=..." 注入。
@@ -44,7 +47,7 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "upgrade" {
-		if err := tui.RunUpgrade(); err != nil {
+		if err := upgrade(); err != nil {
 			fmt.Fprintln(os.Stderr, "升级失败:", err)
 			os.Exit(1)
 		}
@@ -60,7 +63,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "错误:", err)
 		os.Exit(1)
 	}
-	if err := tui.Run(toAgentConfig(cfg), needsSetup, version); err != nil {
+	if err := runInteractive(toAgentConfig(cfg), needsSetup); err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
@@ -133,4 +136,46 @@ func runExecAndExit(args []string) {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+type dashboard interface {
+	Done() <-chan error
+	Relisten(string, int) (string, error)
+	Close()
+}
+
+func runInteractive(models agent.ModelConfig, needsSetup bool) error {
+	standalone := len(os.Args) > 1 && os.Args[1] == "web"
+	if standalone && (needsSetup || models.Flash.Model == "" && models.Pro.Model == "") {
+		return fmt.Errorf("请先配置 ~/.axoncode/model.yaml")
+	}
+	w, err := app.Open(models)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	w.Start()
+	var srv dashboard
+	var url string
+	if standalone || app.WebEnabled() {
+		srv, url, err = startWeb(w)
+		if err != nil && standalone {
+			return err
+		}
+		if srv != nil {
+			defer srv.Close()
+		}
+	}
+	if standalone {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer cancel()
+		fmt.Println(url)
+		select {
+		case err := <-srv.Done():
+			return err
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	return terminal(w, needsSetup, srv, url)
 }

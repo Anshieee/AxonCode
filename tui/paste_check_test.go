@@ -5,6 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"axoncode/app"
+	"axoncode/runner"
+	"axoncode/session"
+
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
@@ -57,8 +61,7 @@ func TestPasteSendShort(t *testing.T) {
 		t.Errorf("❌ 短粘贴不应生成占位符: %q", m.input.Value())
 	}
 
-	em, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	m = em.(model)
+	submitTestInput(t, &m)
 
 	chat := m.chatContent.String()
 	t.Logf("chatContent=%q", chat)
@@ -91,8 +94,7 @@ func TestPasteSendLong(t *testing.T) {
 		t.Errorf("❌ 长粘贴未生成占位符: %q", m.input.Value())
 	}
 
-	em, _ := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	m = em.(model)
+	submitTestInput(t, &m)
 
 	chat := m.chatContent.String()
 	t.Logf("chatContent=%q", chat)
@@ -107,5 +109,26 @@ func TestPasteSendLong(t *testing.T) {
 	}
 	if strings.Contains(chat, "\r") {
 		t.Errorf("❌ 仍残留 \\r: %q", chat)
+	}
+}
+
+func attachTestService(t *testing.T, m *model, sess *session.Manager) {
+	t.Helper()
+	m.service = app.New(runner.Request{Models: m.models, Workspace: m.workspace, Session: sess}, true, m.pendingNewConv)
+	t.Cleanup(m.service.Close)
+	m.updates = m.service.Subscribe()
+	t.Cleanup(m.updates.Close)
+}
+
+func submitTestInput(t *testing.T, m *model) {
+	t.Helper()
+	attachTestService(t, m, nil)
+	*m = mustModel(m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter})))
+	for !m.streaming {
+		u, ok := m.updates.Next()
+		if !ok {
+			t.Fatal("expected turn start")
+		}
+		*m = mustModel(m.Update(u))
 	}
 }

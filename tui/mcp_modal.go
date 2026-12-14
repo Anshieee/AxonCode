@@ -19,8 +19,8 @@ func (m *model) mcpListMessage() string {
 		return "未配置任何 MCP server。用 `/mcp-add` 添加。"
 	}
 	statusByName := map[string]mcp.ServerStatus{}
-	if m.mcpMgr != nil {
-		for _, st := range m.mcpMgr.Status() {
+	if m.runtime != nil && m.runtime.MCP != nil {
+		for _, st := range m.runtime.MCP.Status() {
 			statusByName[st.Name] = st
 		}
 	}
@@ -70,14 +70,12 @@ func (m *model) submitMcpAdd() {
 		cfg.Command = fields[1] // stdio 传输
 		cfg.Args = fields[2:]
 	}
-	if err := mcp.AddServer(cfg); err != nil {
+	if err := m.runtime.AddMCP(cfg); err != nil {
 		m.mcpAddErr = "保存失败: " + err.Error()
 		return
 	}
 	// 后台连接(握手可能耗时,别阻塞 UI);结果可用 /mcp-list 查看。
-	if m.mcpMgr != nil {
-		go m.mcpMgr.Connect(cfg)
-	}
+
 	m.showMcpAdd = false
 	m.mcpAddErr = ""
 	m.mcpAddInput.Blur()
@@ -112,12 +110,10 @@ func (m *model) submitMcpDelete() {
 		return
 	}
 	name := m.mcpDelNames[m.mcpDelIdx]
-	if _, err := mcp.DeleteServer(name); err != nil {
+	if err := m.runtime.DeleteMCP(name); err != nil {
 		m.appendChat("System", "删除失败: "+err.Error())
 	} else {
-		if m.mcpMgr != nil {
-			m.mcpMgr.Disconnect(name)
-		}
+
 		m.appendChat("System", fmt.Sprintf("已删除 MCP server「%s」。", name))
 	}
 	m.showMcpDelete = false

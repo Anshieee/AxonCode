@@ -1,9 +1,7 @@
 package tui
 
 import (
-	"axoncode/agent"
 	"axoncode/config"
-	"axoncode/tools"
 	"context"
 	"errors"
 	"fmt"
@@ -1012,37 +1010,17 @@ func (m *model) submitSetup() tea.Cmd {
 			cfg.Pro.ContextWindow = cw
 		}
 	}
-	if err := config.Save(cfg); err != nil {
+	renamedFrom := ""
+	if editing && provider != archiveName {
+		renamedFrom = provider
+	}
+	models, err := m.service.SaveModels(cfg, archiveName, renamedFrom)
+	if err != nil {
 		m.setupErr = fmt.Sprintf(T("setup.error.save"), err)
 		return nil
 	}
-	// 同步存档到 provider.yaml(按供应商名),供 /provider 快捷切换。存档失败不致命,不挡 /config。
-	_ = config.SaveProvider(archiveName, cfg)
-	// 二次修改时把 name 改成了别的 → 当改名处理,清掉旧槽,免得留一份同内容的孤儿存档。
-	renamedFrom := ""
-	if editing && provider != archiveName {
-		_ = config.DeleteProvider(provider)
-		renamedFrom = provider
-	}
-	loaded, err := config.Load()
-	if err != nil {
-		m.setupErr = fmt.Sprintf(T("setup.error.reload"), err)
-		return nil
-	}
-	m.models = agent.ModelConfig{
-		Flash: agent.ModelEntry(loaded.Flash),
-		Pro:   agent.ModelEntry(loaded.Pro),
-	}
-	m.activeModelRole = "flash"
-	m.activeModelID = m.models.Flash.Model
-	if m.activeModelID == "" {
-		m.activeModelRole = "pro"
-		m.activeModelID = m.models.Pro.Model
-	}
-	// 模型换了:视觉能力可能变,重置 —— 先用新模型的缓存值垫初值,下面返回探测命令立刻重探。
-	m.visionByModel = loadVisionCaps(m.models)
-	// 窗口也可能变了:单次 Write 上限随窗口自适应,重算注入(见 agent.WriteContentLimitFor)。
-	tools.SetWriteContentLimit(agent.WriteContentLimitFor(m.models))
+	m.models = models
+	m.restoreModelPin(m.modelPin)
 	// 重置 modal 状态
 	m.showSetup = false
 	m.setupRequired = false
@@ -1066,10 +1044,9 @@ func (m *model) submitSetup() tea.Cmd {
 	if renamedFrom != "" {
 		m.appendChat("System", fmt.Sprintf(T("setup.renamed_from"), renamedFrom, archiveName))
 	}
-	// 对新配置的模型重探视觉能力(结果经 visionCapMsg 回灌当前会话 + 覆盖缓存)。
 	// 余额也重探:换了供应商/Key,旧值已无意义,先清空待新值回灌。
 	m.balance = ""
-	cmds := visionProbeCmds(m.models)
+	var cmds []tea.Cmd
 	if cmd := balanceProbeCmd(m.models); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
@@ -1135,40 +1112,20 @@ func (m *model) applyProvider(name string) tea.Cmd {
 		m.appendChat("System", fmt.Sprintf(T("provider.unknown"), name))
 		return nil
 	}
-	if err := config.Save(cfg); err != nil {
-		m.appendChat("System", fmt.Sprintf(T("provider.error.save"), err))
-		return nil
-	}
-	loaded, err := config.Load()
+	models, err := m.service.SaveModels(cfg, "", "")
 	if err != nil {
 		m.appendChat("System", fmt.Sprintf(T("provider.error.save"), err))
 		return nil
 	}
-	m.models = agent.ModelConfig{
-		Flash: agent.ModelEntry(loaded.Flash),
-		Pro:   agent.ModelEntry(loaded.Pro),
-	}
-	m.activeModelRole = "flash"
-	m.activeModelID = m.models.Flash.Model
-	if m.activeModelID == "" {
-		m.activeModelRole = "pro"
-		m.activeModelID = m.models.Pro.Model
-	}
-	// 换了供应商 → 视觉能力可能变,先用缓存垫初值,再返回探测命令重探。
-	m.visionByModel = loadVisionCaps(m.models)
-	// 窗口也可能变了:单次 Write 上限随窗口自适应,重算注入(见 agent.WriteContentLimitFor)。
-	tools.SetWriteContentLimit(agent.WriteContentLimitFor(m.models))
+	m.models = models
+	m.restoreModelPin(m.modelPin)
 	m.invalidateBanner()
 	m.appendChat("System", fmt.Sprintf(T("provider.switched"), name, m.models.Flash.Model, m.models.Pro.Model))
 	m.refreshViewport()
-	// /provider 切供应商后同步 Web 面板模型名(Hub 快照的 Models 只在启动时设过一次,
-	// 不广播的话浏览器右栏仍显示旧模型)。
-	if m.hub != nil {
-		m.hub.SetModels(m.models.Flash.Model, m.models.Pro.Model, m.activeModelRole)
-	}
+
 	// 换供应商 → 余额变了,先清空待重探回灌。
 	m.balance = ""
-	cmds := visionProbeCmds(m.models)
+	var cmds []tea.Cmd
 	if cmd := balanceProbeCmd(m.models); cmd != nil {
 		cmds = append(cmds, cmd)
 	}

@@ -1,0 +1,355 @@
+// Package app owns workspace state and drives turns without a frontend event loop.
+package app
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+
+	"axoncode/agent"
+	"axoncode/runner"
+	"axoncode/session"
+	"axoncode/workflow"
+)
+
+type Input struct {
+	Text     string
+	Images   []string
+	Workflow *workflow.Script
+	Args     any
+	// Draft is an opaque terminal edit buffer, never sent to the model.
+	Draft string
+}
+
+// Turn exposes only user actions. Service is the sole consumer of runner events.
+type Turn interface {
+	Cancel()
+	Review(uint64, bool) bool
+	Answer(uint64, string) bool
+}
+type queuedInput struct {
+	ctx   context.Context
+	input Input
+}
+
+type State struct {
+	History             []agent.ChatMessage
+	Summary             string
+	Pin                 string
+	Mode                agent.AgentMode
+	Working             agent.WorkingMode
+	Usage               *agent.UsageInfo
+	Pending, Compacting bool
+	Turn                Turn
+	Task
+}
+
+type Update struct {
+	Flash, Pro string
+	Kind       string
+	Text       string
+	State      State
+	Input      Input
+	Event      runner.Event
+	Sessions   []session.ConvInfo
+	Queue      []string
+}
+
+type Service struct {
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	waiting               *Update
+	stopProbe             context.CancelFunc
+	mu                    sync.Mutex
+	run                   *runner.Runner
+	cfg                   runner.Request
+	state                 State
+	queue                 []queuedInput
+	listeners             map[*Subscription]struct{}
+	closed                bool
+	workers               sync.WaitGroup
+	generation, shadowPct int
+	shadowing             bool
+}
+
+// New accepts an optional session. A nil session is suitable for one-shot exec.
+func New(cfg runner.Request, interactive, pending bool) *Service {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Service{ctx: ctx, cancel: cancel, run: runner.New(runner.Options{Interactive: interactive}), cfg: cfg, listeners: make(map[*Subscription]struct{})}
+	s.state = State{History: cloneHistory(cfg.History), Summary: cfg.Summary, Pin: cfg.ForceRole, Mode: cfg.Mode, Working: cfg.WorkingMode, Pending: pending}
+	if s.state.Pin == "" {
+		s.state.Pin = "auto"
+	}
+	if s.state.Mode == "" {
+		s.state.Mode = agent.AgentMode_Auto
+	}
+	if s.state.Working == "" {
+		s.state.Working = agent.WorkingModeDefault
+	}
+	return s
+}
+
+func (s *Service) Snapshot() State { s.mu.Lock(); defer s.mu.Unlock(); return s.snapshot() }
+func (s *Service) snapshot() State {
+	st := s.state
+	st.History = cloneHistory(st.History)
+	st.Plan = slices.Clone(st.Plan)
+	st.Phases = slices.Clone(st.Phases)
+	for i := range st.Plan {
+		st.Plan[i].DependsOn = slices.Clone(st.Plan[i].DependsOn)
+	}
+	if st.Usage != nil {
+		u := *st.Usage
+		st.Usage = &u
+	}
+	return st
+}
+
+func (s *Service) Active() Turn { s.mu.Lock(); defer s.mu.Unlock(); return s.state.Turn }
+func (s *Service) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.cancel()
+	if s.stopProbe != nil {
+		s.stopProbe()
+	}
+	s.queue = nil
+	if t := s.state.Turn; t != nil {
+		t.Cancel()
+	}
+	s.mu.Unlock()
+	s.workers.Wait()
+	s.mu.Lock()
+	for sub := range s.listeners {
+		sub.stop()
+		delete(s.listeners, sub)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) busy() bool { return s.state.Turn != nil || s.state.Compacting }
+
+func (s *Service) Send(ctx context.Context, in Input) (State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return State{}, context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return State{}, err
+	}
+	in.Text = strings.TrimSpace(in.Text)
+	if in.Text == "" && len(in.Images) == 0 {
+		return State{}, errors.New("empty message")
+	}
+	in.Images = slices.Clone(in.Images)
+	if s.busy() {
+		s.queue = append(s.queue, queuedInput{ctx, in})
+		s.publishQueue()
+		return s.snapshot(), nil
+	}
+	if err := s.start(ctx, in); err != nil {
+		return State{}, err
+	}
+	return s.snapshot(), nil
+}
+
+func (s *Service) start(ctx context.Context, in Input) error {
+	if err := s.ensure(); err != nil {
+		return err
+	}
+	s.applyShadow()
+	st := &s.state
+	req := s.cfg
+	req.History = append(cloneHistory(st.History), agent.ChatMessage{Role: "user", Content: ResolveFileMentions(in.Text, req.Workspace), ImagePaths: in.Images, WorkingMode: st.Working})
+	req.UserText = in.Text
+	req.Mode, req.ForceRole, req.Summary, req.WorkingMode = st.Mode, st.Pin, st.Summary, st.Working
+	if req.Session != nil {
+		req.PrefixSignature = PrefixSignature(req.Workspace, req.SkillCatalog)
+		// Save the submitted question even if cancellation precedes the first token.
+		if err := req.Session.SaveGob("history.gob", req.History); err != nil {
+			return err
+		}
+		if req.Session.ConvTitle() == "" {
+			title := []rune(in.Text)
+			req.Session.SetConvTitle(string(title[:min(40, len(title))]))
+			s.sessions()
+		}
+	}
+	var t *runner.Turn
+	var err error
+	if in.Workflow != nil {
+		t, err = s.run.StartWorkflow(ctx, req, in.Workflow, in.Args)
+	} else {
+		t, err = s.run.StartChat(ctx, req)
+	}
+	if err != nil {
+		return err
+	}
+	st.Turn = t
+	st.History = cloneHistory(req.History)
+	st.Task = Task{Goal: in.Text, Status: "running"}
+	s.saveTask()
+	s.emit(Update{Kind: "started", Input: in, State: s.snapshot()})
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		for ev := range t.Events() {
+			s.accept(t, ev)
+		}
+	}()
+	return nil
+}
+
+func (s *Service) accept(t *runner.Turn, ev runner.Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := &s.state
+	if st.Turn != t {
+		return
+	}
+	u := Update{Kind: "event", Event: ev}
+	u.State.Turn = t
+	done, failed, canceled := false, false, false
+	switch m := ev.Message.(type) {
+	case agent.VisionUnsupportedMsg:
+		if s.stopProbe != nil {
+			s.stopProbe()
+		}
+		s.setVision(m.Model+"@"+m.BaseURL, false)
+	case agent.HistoryUpdateMsg:
+		st.History = slices.Clone(runner.ConversationMessages(m.History))
+	case agent.CompactedMsg:
+		st.Summary = m.Summary
+		s.lowerUsage(m.EstPromptTokens)
+		if len(m.History) > 0 {
+			st.History = slices.Clone(runner.ConversationMessages(m.History))
+		}
+		s.generation++
+		s.shadowPct = 0
+	case agent.ContextReclaimedMsg:
+		s.lowerUsage(m.EstPromptTokens)
+	case agent.UsageMsg:
+		st.Usage = &m.Usage
+	case agent.PlanCreatedMsg:
+		st.Plan = slices.Clone(m.Plans)
+		st.PlanKind = m.Kind
+		st.Phases = slices.Clone(m.Phases)
+		s.saveTask()
+	case agent.TaskStatusMsg:
+		for i, p := range st.Plan {
+			if p.ID == m.ID {
+				st.Plan[i].Status = m.Status
+				if m.Summary != "" {
+					st.Plan[i].Summary = m.Summary
+				}
+				s.saveTask()
+			}
+		}
+	case agent.StreamDoneMsg:
+		done = true
+	case agent.StreamErrMsg:
+		failed = true
+		canceled = errors.Is(m.Err, context.Canceled)
+	}
+	if ev.RequestID != 0 {
+		if ev.Resolved {
+			s.waiting = nil
+		} else {
+			pending := u
+			s.waiting = &pending
+		}
+	}
+	if done || failed {
+		s.waiting = nil
+		st.Turn = nil
+		st.Status = "done"
+		if failed {
+			st.Status = "failed"
+		}
+		if canceled {
+			st.Status = "interrupted"
+		}
+		s.saveTask()
+	}
+	s.emit(u)
+	if done || failed {
+		s.sessions()
+	}
+	if canceled {
+		s.queue = nil
+		s.publishQueue()
+		return
+	}
+	if done && !s.closed && s.autoCompact() {
+		return
+	}
+	if done || failed {
+		s.next()
+	}
+}
+
+func (s *Service) next() {
+	for !s.closed && len(s.queue) > 0 {
+		in := s.queue[0]
+		s.queue[0] = queuedInput{}
+		s.queue = s.queue[1:]
+		s.publishQueue()
+		if in.ctx.Err() != nil {
+			continue
+		}
+		if err := s.start(in.ctx, in.input); err != nil {
+			s.notice(err.Error())
+			continue
+		}
+		break
+	}
+}
+
+func (s *Service) queued() []string {
+	var q []string
+	for _, in := range s.queue {
+		q = append(q, in.input.Text)
+	}
+	return q
+}
+
+func (s *Service) publishQueue() {
+	s.emit(Update{Kind: "queued", Queue: s.queued()})
+}
+
+func (s *Service) notice(text string) { s.emit(Update{Kind: "notice", Text: text}) }
+
+func (s *Service) Notify(kind, text string) {
+	if kind != "show_thinking" && kind != "balance" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.emit(Update{Kind: kind, Text: text})
+}
+
+func (s *Service) lowerUsage(tokens int) {
+	if u := s.state.Usage; u != nil && tokens > 0 && tokens < u.PromptTokens {
+		u.PromptTokens = tokens
+		u.PromptCacheHitTokens = 0
+	}
+}
+
+func cloneHistory(src []agent.ChatMessage) []agent.ChatMessage {
+	h := slices.Clone(src)
+	for i := range h {
+		h[i].ImagePaths = slices.Clone(h[i].ImagePaths)
+		h[i].ToolCalls = slices.Clone(h[i].ToolCalls)
+		h[i].ContentParts = slices.Clone(h[i].ContentParts)
+		for j, v := range h[i].ContentParts {
+			if v.ImageURL != nil {
+				img := *v.ImageURL
+				h[i].ContentParts[j].ImageURL = &img
+			}
+		}
+	}
+	return h
+}

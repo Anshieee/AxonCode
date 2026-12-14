@@ -1,0 +1,72 @@
+package web
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"axoncode/agent"
+	"axoncode/app"
+	"axoncode/runner"
+	"axoncode/session"
+)
+
+func TestDashboardWithoutTerminal(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	wd := t.TempDir()
+	mgr, err := session.New(wd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer model.Close()
+	cfg := agent.ModelConfig{Flash: agent.ModelEntry{Model: "mock", BaseURL: model.URL}}
+	svc := app.New(runner.Request{Session: mgr, Models: cfg, Workspace: wd, ForceRole: "flash"}, true, false)
+	defer svc.Close()
+	h := NewHub("mock", "", wd, "zh")
+	server := NewServer(h)
+	detach := server.Bind(&app.Workspace{Service: svc, Root: wd, Session: mgr, Models: cfg})
+	defer detach()
+	await := func(check func(Snapshot) bool) {
+		t.Helper()
+		for until := time.Now().Add(5 * time.Second); time.Now().Before(until); {
+			if check(h.SnapshotCopy()) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out: %+v", h.SnapshotCopy())
+	}
+	server.OnSetMode("review")
+	await(func(s Snapshot) bool { return s.Mode == "review" })
+	r := httptest.NewRequest(http.MethodPost, "/api/input?t="+server.token, strings.NewReader(`{"text":"question"}`))
+	res := httptest.NewRecorder()
+	server.handleInput(res, r)
+	if res.Code != 204 {
+		t.Fatal(res.Code)
+	}
+	await(func(s Snapshot) bool { return s.Streaming && len(s.Messages) >= 2 && s.Messages[1].Content == "hello" })
+	server.OnInput("second")
+	await(func(s Snapshot) bool { return len(s.Queued) == 1 })
+	server.OnInterrupt()
+	await(func(s Snapshot) bool { return !s.Streaming && len(s.Queued) == 0 })
+	if st := svc.Snapshot(); st.Status != "interrupted" || st.Turn != nil {
+		t.Fatal("turn not canceled")
+	}
+	h0, _ := runner.LoadHistory(mgr)
+	if len(h0) != 1 || h0[0].Content != "question" {
+		t.Fatalf("lost interrupted question: %+v", h0)
+	}
+	server.OnNewSession()
+	await(func(s Snapshot) bool { return len(s.Messages) == 0 && len(s.Sessions) > 0 })
+}

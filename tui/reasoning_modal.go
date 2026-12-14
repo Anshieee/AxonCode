@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"axoncode/agent"
-	"axoncode/config"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -63,33 +61,13 @@ func reasoningCurrentValue(m model, role, field string) string {
 	return e.ReasoningEffort
 }
 
-// applyReasoningCell 把 (role, field, value) 写到 m.models,并落盘到 ~/.axoncode/model.yaml。
-// value="" 表示"不发该字段"(走 API 默认)。落盘失败时往 chat 写 System 提示但不回滚内存。
 func (m *model) applyReasoningCell(role, field, value string) {
-	apply := func(e *agent.ModelEntry) {
-		switch field {
-		case "thinking":
-			e.Thinking = value
-		case "effort":
-			e.ReasoningEffort = value
-		}
-	}
-	if role == "pro" {
-		apply(&m.models.Pro)
-	} else {
-		apply(&m.models.Flash)
-	}
-	// 先 Load 现有 cfg → 覆盖 Flash/Pro 两个 entry → Save。先 Load 是为了保留 web 配置等其他段。
-	loaded, err := config.Load()
+	models, err := m.service.SetReasoning(role, field, value)
 	if err != nil {
-		m.appendChat("System", "读取配置失败,本次推理参数仅在内存生效:"+err.Error())
+		m.appendChat("System", err.Error())
 		return
 	}
-	loaded.Flash = config.ModelEntry(m.models.Flash)
-	loaded.Pro = config.ModelEntry(m.models.Pro)
-	if err := config.Save(loaded); err != nil {
-		m.appendChat("System", "保存配置失败:"+err.Error())
-	}
+	m.models = models
 }
 
 // reasoningStepRow 在第 row 行的可选值里前进 step 步(±1),环绕,立即应用并落盘。

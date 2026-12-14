@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"axoncode/agent"
+	"axoncode/app"
 	"axoncode/session"
 
 	tea "charm.land/bubbletea/v2"
@@ -274,7 +275,12 @@ func TestCleanStartupNoHistoryOrModeSpam(t *testing.T) {
 		Flash: agent.ModelEntry{BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
 		Pro:   agent.ModelEntry{BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-reasoner"},
 	}
-	m := initialModel(models, false, "0.4.2", nil, nil, "")
+	runtime, openErr := app.Open(models)
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	defer runtime.Close()
+	m := initialModel(models, false, "0.4.2", runtime, nil, "")
 	wm, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
 	m = wm.(model)
 
@@ -295,7 +301,7 @@ func TestCleanStartupNoHistoryOrModeSpam(t *testing.T) {
 	if !m.pendingNewConv {
 		t.Fatal("expected pendingNewConv=true when prior history.gob exists")
 	}
-	convs := m.session.ListConversations()
+	convs := m.service.Sessions()
 	if len(convs) != 1 {
 		t.Fatalf("startup should not create extra empty convs before first message: got %d", len(convs))
 	}
