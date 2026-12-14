@@ -24,18 +24,27 @@ type language struct {
 }
 
 var languages = map[string]language{
-	".go":  {"gopls", "go", nil},
-	".rs":  {"rust-analyzer", "rust", nil},
-	".py":  {"pyright-langserver", "python", []string{"--stdio"}},
-	".ts":  {"typescript-language-server", "typescript", []string{"--stdio"}},
-	".tsx": {"typescript-language-server", "typescriptreact", []string{"--stdio"}},
-	".js":  {"typescript-language-server", "javascript", []string{"--stdio"}},
-	".jsx": {"typescript-language-server", "javascriptreact", []string{"--stdio"}},
-	".c":   {"clangd", "c", nil},
-	".h":   {"clangd", "cpp", nil},
-	".cc":  {"clangd", "cpp", nil},
-	".cpp": {"clangd", "cpp", nil},
-	".hpp": {"clangd", "cpp", nil},
+	".java":  {"jdtls", "java", nil},
+	".cs":    {"csharp-ls", "csharp", nil},
+	".php":   {"intelephense", "php", []string{"--stdio"}},
+	".phtml": {"intelephense", "php", []string{"--stdio"}},
+	".html":  {"vscode-html-language-server", "html", []string{"--stdio"}},
+	".htm":   {"vscode-html-language-server", "html", []string{"--stdio"}},
+	".css":   {"vscode-css-language-server", "css", []string{"--stdio"}},
+	".scss":  {"vscode-css-language-server", "scss", []string{"--stdio"}},
+	".less":  {"vscode-css-language-server", "less", []string{"--stdio"}},
+	".go":    {"gopls", "go", nil},
+	".rs":    {"rust-analyzer", "rust", nil},
+	".py":    {"pyright-langserver", "python", []string{"--stdio"}},
+	".ts":    {"typescript-language-server", "typescript", []string{"--stdio"}},
+	".tsx":   {"typescript-language-server", "typescriptreact", []string{"--stdio"}},
+	".js":    {"typescript-language-server", "javascript", []string{"--stdio"}},
+	".jsx":   {"typescript-language-server", "javascriptreact", []string{"--stdio"}},
+	".c":     {"clangd", "c", nil},
+	".h":     {"clangd", "cpp", nil},
+	".cc":    {"clangd", "cpp", nil},
+	".cpp":   {"clangd", "cpp", nil},
+	".hpp":   {"clangd", "cpp", nil},
 }
 
 // ErrInput marks invalid positions and unreadable paths. A name-only
@@ -88,7 +97,11 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 	if !ok {
 		return nil, fmt.Errorf("没有为 %s 配置语言服务器", filepath.Ext(q.Path))
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	timeout := 20 * time.Second
+	if lang.server == "jdtls" || lang.server == "csharp-ls" {
+		timeout = 60 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	stop := context.AfterFunc(m.ctx, cancel)
 	defer stop()
@@ -139,17 +152,43 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 		c = nil
 	}
 	if c == nil {
-		exe, err := exec.LookPath(lang.server)
+		command := lang.server
+		if home := os.Getenv("JDTLS_HOME"); lang.server == "jdtls" && filepath.IsAbs(home) {
+			command = filepath.Join(home, "bin", "jdtls")
+		}
+		exe, err := exec.LookPath(command)
 		if err != nil {
-			return nil, fmt.Errorf("PATH 中找不到 %s", lang.server)
+			return nil, fmt.Errorf("找不到语言服务器 %s，请检查 PATH 或安装路径", command)
 		}
 		if !filepath.IsAbs(exe) {
 			return nil, errors.New("LSP 需要绝对路径的可执行文件")
 		}
-		c, err = start(ctx, m.command(m.root, exe, lang.args...), m.root, lang.server)
+		args := lang.args
+		var dataDir string
+		if lang.server == "jdtls" {
+			// Eclipse locks its data directory. Do not share it with an IDE or another session.
+			dataDir, err = os.MkdirTemp("", "axoncode-jdtls-")
+			if err != nil {
+				return nil, err
+			}
+			args = []string{"-data", dataDir}
+		}
+		cmd := m.command(m.root, exe, args...)
+		if lang.server == "jdtls" {
+			// A VS Code Java extension can bundle a newer runtime than the system JDK.
+			// Scope its JAVA_HOME to this child only.
+			if jre := bundledJavaHome(os.Getenv("JDTLS_HOME")); jre != "" {
+				cmd.Env = append(cmd.Environ(), "JAVA_HOME="+jre)
+			}
+		}
+		c, err = start(ctx, cmd, m.root, lang.server)
 		if err != nil {
+			if dataDir != "" {
+				removeJDTData(dataDir)
+			}
 			return nil, fmt.Errorf("%s: %w", lang.server, err)
 		}
+		c.dataDir = dataDir
 		m.clients[lang.server] = c
 	}
 	// jsonrpc2's pipe writes aren't context-aware. Kill an unresponsive
@@ -163,6 +202,36 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 		return nil, ctx.Err()
 	}
 	return items, err
+}
+
+// Batch launchers can exit just before Java releases the last index handle.
+func removeJDTData(dir string) {
+	for i := 0; i < 5; i++ {
+		if os.RemoveAll(dir) == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func bundledJavaHome(home string) string {
+	home = filepath.Clean(home)
+	if !filepath.IsAbs(home) || filepath.Base(home) != "server" || !strings.HasPrefix(filepath.Base(filepath.Dir(home)), "redhat.java-") {
+		return ""
+	}
+	name := "java"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	dir := filepath.Join(filepath.Dir(home), "jre")
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		jre := filepath.Join(dir, entry.Name())
+		if info, err := os.Stat(filepath.Join(jre, "bin", name)); err == nil && info.Mode().IsRegular() {
+			return jre
+		}
+	}
+	return ""
 }
 
 func readDocument(root, path string) (string, error) {

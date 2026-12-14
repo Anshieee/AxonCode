@@ -41,14 +41,20 @@ func closeServersLocked() {
 
 func lspCommand(mode SandboxMode, root, exe string, args ...string) *exec.Cmd {
 	if mode == SandboxNative && nativeIsolationAvailable() {
-		// Only absolute PATH lookups and fixed arguments from internal/lsp.
-		quoted := "'" + strings.ReplaceAll(exe, "'", "'\\''") + "'"
-		return nativeShellCmd("exec "+quoted+" "+strings.Join(args, " "), root)
+		parts := append([]string{exe}, args...)
+		for i, s := range parts {
+			parts[i] = "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+		}
+		return nativeShellCmd("exec "+strings.Join(parts, " "), root)
 	}
 	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(exe), ".cmd") {
-		// npm installs language servers as .cmd shims on Windows.
-		cmd = plainShellCmd(`"`+exe+`" `+strings.Join(args, " "), root)
+	if runtime.GOOS == "windows" && (strings.EqualFold(filepath.Ext(exe), ".cmd") || strings.EqualFold(filepath.Ext(exe), ".bat")) {
+		// Windows npm and Eclipse launchers are often batch scripts.
+		parts := append([]string{exe}, args...)
+		for i, s := range parts {
+			parts[i] = `"` + s + `"`
+		}
+		cmd = plainShellCmd(strings.Join(parts, " "), root)
 	} else {
 		cmd = exec.Command(exe, args...)
 	}

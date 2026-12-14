@@ -51,6 +51,7 @@ type client struct {
 	cmd     *exec.Cmd
 	conn    *jsonrpc2.Conn
 	root    string
+	dataDir string
 	pull    bool
 	uri     string
 	version int
@@ -94,8 +95,11 @@ func start(ctx context.Context, cmd *exec.Cmd, root, server string) (*client, er
 
 func (c *client) initialize(ctx context.Context, server string) error {
 	opts := object{}
-	if server == "gopls" {
+	switch server {
+	case "gopls":
 		opts["pullDiagnostics"] = true
+	case "vscode-html-language-server":
+		opts["embeddedLanguages"] = object{"css": true, "javascript": true}
 	}
 	var result struct {
 		Capabilities struct {
@@ -128,11 +132,20 @@ func (c *client) folders() []object {
 func (c *client) handle(_ context.Context, _ *jsonrpc2.Conn, r *jsonrpc2.Request) (any, error) {
 	switch r.Method {
 	case "workspace/configuration":
-		var cfg struct{ Items []json.RawMessage }
+		var cfg struct{ Items []struct{ Section string } }
 		if r.Params != nil {
 			_ = json.Unmarshal(*r.Params, &cfg)
 		}
-		return make([]any, len(cfg.Items)), nil
+		settings := make([]any, len(cfg.Items))
+		for i, item := range cfg.Items {
+			switch item.Section {
+			case "css", "scss", "less":
+				settings[i] = object{"validate": true}
+			case "html":
+				settings[i] = object{"validate": object{"styles": true, "scripts": true}}
+			}
+		}
+		return settings, nil
 	case "workspace/workspaceFolders":
 		return c.folders(), nil
 	case "workspace/applyEdit":
@@ -173,9 +186,13 @@ func (c *client) disconnected() bool {
 func (c *client) kill() { _ = c.cmd.Process.Kill() }
 
 func (c *client) close() {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	grace := time.Second
+	if c.dataDir != "" {
+		grace = 5 * time.Second
+	} // Eclipse flushes indexes on shutdown.
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
 	defer cancel()
-	timer := time.AfterFunc(time.Second, c.kill)
+	timer := time.AfterFunc(grace, c.kill)
 	defer timer.Stop()
 	if !c.disconnected() {
 		if c.conn.Call(ctx, "shutdown", nil, nil) == nil {
@@ -184,6 +201,9 @@ func (c *client) close() {
 	}
 	_ = c.conn.Close()
 	_ = c.cmd.Wait()
+	if c.dataDir != "" {
+		removeJDTData(c.dataDir)
+	}
 }
 
 func (c *client) query(ctx context.Context, lang, path, text string, pos position, op string) ([]Item, error) {
@@ -273,7 +293,11 @@ func (c *client) diagnostics(ctx context.Context, path string, doc object) ([]It
 		ds = result.Items
 	} else {
 		// Push servers may publish syntax errors first and type errors later.
-		timer := time.NewTimer(5 * time.Second)
+		waitForFirst := 5 * time.Second
+		if c.dataDir != "" || strings.EqualFold(filepath.Ext(path), ".cs") {
+			waitForFirst = 30 * time.Second
+		}
+		timer := time.NewTimer(waitForFirst)
 		defer timer.Stop()
 		received := false
 	wait:

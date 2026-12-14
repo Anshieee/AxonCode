@@ -39,17 +39,27 @@ func graphFixture(t *testing.T) string {
 	return root
 }
 
-func TestLSPPushServers(t *testing.T) {
+func TestLSPDiagnosticsServers(t *testing.T) {
 	for _, tc := range []struct{ exe, file, bad, good string }{
+		{"csharp-ls", "Demo.cs", "class Demo { int x = ; }\n", "class Demo { int x = 1; }\n"},
+		{"jdtls", "Demo.java", "class Demo { int x = ; }\n", "class Demo { int x = 1; }\n"},
+		{"intelephense", "demo.php", "<?php function demo( { }\n", "<?php function demo() { }\n"},
+		{"vscode-html-language-server", "demo.html", "<html><style>p { color: ; }</style></html>", "<html><style>p { color: red; }</style></html>"},
+		{"vscode-css-language-server", "demo.css", "p { color: ; }", "p { color: red; }"},
 		{"typescript-language-server", "demo.ts", "const value: number = 'bad';\n", "const value: number = 1;\n"},
 		{"pyright-langserver", "demo.py", "value: int = 'bad'\n", "value: int = 1\n"},
 	} {
 		t.Run(tc.exe, func(t *testing.T) {
-			if _, err := exec.LookPath(tc.exe); err != nil {
+			if _, err := exec.LookPath(tc.exe); err != nil && !(tc.exe == "jdtls" && os.Getenv("JDTLS_HOME") != "") {
 				t.Skip(err)
 			}
 			t.Setenv("AXONCODE_LSP", "")
 			root := graphFixture(t)
+			if tc.exe == "csharp-ls" {
+				if err := os.WriteFile(filepath.Join(root, "Demo.csproj"), []byte(`<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>`), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
 			check := func(src string) string {
 				t.Helper()
 				if err := os.WriteFile(filepath.Join(root, tc.file), []byte(src), 0644); err != nil {
@@ -63,7 +73,7 @@ func TestLSPPushServers(t *testing.T) {
 				return res.Output
 			}
 			if !strings.Contains(check(tc.bad), "[error]") {
-				t.Fatal("missing type error")
+				t.Fatal("missing diagnostic")
 			}
 			if strings.Contains(check(tc.good), "[error]") {
 				t.Fatal("stale diagnostic")

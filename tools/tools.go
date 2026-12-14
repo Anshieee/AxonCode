@@ -170,7 +170,7 @@ var Tools = []Tool{
 			"\n- 看一个文件有哪些符号 → op=outline;它 import 了什么 → op=imports(给 path)" +
 			"\n\n**何时不要**:搜的是注释/字符串/任意文本(用 Grep);非代码文件。" +
 			"\n\n结果是 `文件:行`(+签名/调用方),已截断分页。注:调用关系按名解析,同名会合并。" +
-			"\n支持语言:Go(stdlib 精确)+ TS/JS/Python/Java/Rust/C/C++/C#/Ruby/PHP/Kotlin/Swift/Scala/Dart/Vue/Svelte。其它(shell/css/json/md 等)用 Grep。",
+			"\n支持语言:Go(stdlib 精确)+ TS/JS/Python/Java/Rust/C/C++/C#/Ruby/PHP/Kotlin/Swift/Scala/Dart/Vue/Svelte。HTML/CSS/SCSS/Less 可用 LSP diagnostics 或按行列查询(取决于服务器能力)，不建图；文本搜索用 Grep。",
 		Parameters: ToolParam{
 			Type: "object",
 			Properties: map[string]PropDef{

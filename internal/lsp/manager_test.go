@@ -70,6 +70,25 @@ func TestGopls(t *testing.T) {
 	}
 }
 
+func TestAdditionalLanguageServers(t *testing.T) {
+	for _, tc := range []struct{ ext, server, id, args string }{
+		{".cs", "csharp-ls", "csharp", ""},
+		{".java", "jdtls", "java", ""},
+		{".php", "intelephense", "php", "--stdio"},
+		{".phtml", "intelephense", "php", "--stdio"},
+		{".html", "vscode-html-language-server", "html", "--stdio"},
+		{".htm", "vscode-html-language-server", "html", "--stdio"},
+		{".css", "vscode-css-language-server", "css", "--stdio"},
+		{".less", "vscode-css-language-server", "less", "--stdio"},
+		{".scss", "vscode-css-language-server", "scss", "--stdio"},
+	} {
+		l := languages[tc.ext]
+		if l.server != tc.server || l.id != tc.id || strings.Join(l.args, " ") != tc.args {
+			t.Errorf("%s: %+v", tc.ext, l)
+		}
+	}
+}
+
 func TestLocate(t *testing.T) {
 	for _, tc := range []struct {
 		src, name string

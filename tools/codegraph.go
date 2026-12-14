@@ -181,7 +181,7 @@ func graphQuery(op, name, path string, kind codegraph.Kind, max int, args map[st
 // cgEmptyHint 在查询无结果时附带:提醒可能符号不存在或文件类型未被解析,引导用 Grep 复核。
 // 防止模型把"图谱没收录"误判成"绝对不存在"。
 func cgEmptyHint() string {
-	return "\n\n提示:无结果可能是符号确实不存在、或该文件类型不在图谱覆盖内(仅 Go 及主流编程语言;shell/css/json/md 等走 Grep)。可改用 Grep 复核。"
+	return "\n\n提示:无结果可能是符号确实不存在、或该文件类型不在图谱覆盖内(仅 Go 及主流编程语言;HTML/CSS 可用 LSP diagnostics 或按行列查询，文本搜索走 Grep)。可改用 Grep 复核。"
 }
 
 func formatSymbols(title string, syms []codegraph.Symbol, total int) string {

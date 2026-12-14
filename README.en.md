@@ -150,7 +150,9 @@ Use `/mcp-add`, `/mcp-list`, and `/mcp-delete` to manage MCP servers. Place Skil
 
 The code graph queries definitions, references, callers, callees, implementations, and impact. Besides Go, it supports TypeScript, JavaScript, Python, Java, Rust, C, C++, C#, and other languages. Indexing runs in the background and updates on demand after changes.
 
-**Optional LSP support.** Put `gopls`, `typescript-language-server` (with TypeScript), `pyright-langserver`, `rust-analyzer` or `clangd` on your PATH. Use trusted projects only, since servers may invoke build tools. Docker mode disables host LSP.
+**Optional LSP support.** Put `gopls`, `typescript-language-server` (with TypeScript), `pyright-langserver`, `rust-analyzer`, `clangd`, `jdtls` (Java), `csharp-ls` (C#), `intelephense` (PHP), `vscode-html-language-server` or `vscode-css-language-server` (CSS, SCSS, Less) on your PATH. Use trusted projects only, since servers may invoke build tools. Docker mode disables host LSP.
+
+Alternatively, set `JDTLS_HOME` to the absolute directory containing `bin/jdtls`. For Java and C#, start with an explicit diagnostics request to allow time for indexing. HTML and stylesheet queries require a file path and, for navigation, a source position. HTML checks focus on embedded styles and scripts.
 
 In `CodeGraph`, name-only queries use the graph. For precise `def` or `refs`, supply `path` and `name` to resolve a unique definition, or specify `path`, `line` and either `name` or `column` at a use site. Lines and UTF-16 columns start at 1. Named queries indicate when they fall back to graph results. Use `diagnostics` with `path` to check one file.
 
