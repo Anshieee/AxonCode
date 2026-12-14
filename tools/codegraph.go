@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -24,6 +25,7 @@ func CodeGraphCalls() int { return int(cgCalls.Load()) }
 // 留到模型显式查询时惰性构建。只有识别为项目根才像以前那样开机就建。
 func SetCodeGraphRoot(root string) {
 	cgIndex = codegraph.NewIndex(root)
+	setLSPRoot(root)
 	cgIndex.Prewarm()
 }
 
@@ -46,8 +48,12 @@ const cgDefaultMax = 60
 
 // CodeGraph 是工具入口:基于符号图谱做代码导航。op 见 cgOps / 工具描述。
 //
-//	symbols def refs outline imports | callers callees | implementers subtypes supertypes | impact | reindex
+//	symbols def refs diagnostics outline imports | callers callees | implementers subtypes supertypes | impact | reindex
 func CodeGraph(args map[string]any) ToolResult {
+	return codeGraphContext(context.Background(), args)
+}
+
+func codeGraphContext(ctx context.Context, args map[string]any) ToolResult {
 	cgCalls.Add(1)
 	if cgIndex == nil {
 		return ToolResult{Output: "代码图谱未启用(workspace 未初始化)", Success: false}
@@ -67,6 +73,13 @@ func CodeGraph(args map[string]any) ToolResult {
 		max = cgDefaultMax
 	}
 
+	if op == "diagnostics" || ((op == "def" || op == "refs") && (path != "" || args["line"] != nil || args["column"] != nil)) {
+		return semanticQuery(ctx, op, path, name, args, max)
+	}
+	return graphQuery(op, name, path, kind, max, args)
+}
+
+func graphQuery(op, name, path string, kind codegraph.Kind, max int, args map[string]any) ToolResult {
 	switch op {
 	case "reindex":
 		n, err := cgIndex.Reindex()
@@ -161,7 +174,7 @@ func CodeGraph(args map[string]any) ToolResult {
 		return ToolResult{Output: formatImpact(name, depth, nodes, total), Success: true}
 
 	default:
-		return ToolResult{Output: "未知 op,可选: symbols | def | refs | callers | callees | implementers | subtypes | supertypes | impact | imports | outline | reindex", Success: false}
+		return ToolResult{Output: "未知 op,可选: symbols | def | refs | callers | callees | implementers | subtypes | supertypes | impact | imports | outline | diagnostics | reindex", Success: false}
 	}
 }
 

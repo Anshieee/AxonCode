@@ -7,6 +7,7 @@ import (
 
 	"axoncode/agent"
 	"axoncode/runner"
+	"axoncode/tools"
 )
 
 func Execute(ctx context.Context, cfg agent.ModelConfig, prompt string, write func(string)) error {
@@ -14,6 +15,7 @@ func Execute(ctx context.Context, cfg agent.ModelConfig, prompt string, write fu
 	home, _ := os.UserHomeDir()
 
 	_, skillCatalog := prepareTools(wd, home, cfg)
+	defer tools.CloseLSP()
 	svc := New(runner.Request{Models: cfg, Mode: agent.AgentMode_Auto, Workspace: wd, SkillCatalog: skillCatalog}, false, false)
 	defer svc.Close()
 	sub := svc.Subscribe()

@@ -1,0 +1,118 @@
+package lsp
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func direct(root, exe string, args ...string) *exec.Cmd {
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = root
+	return cmd
+}
+
+func TestGopls(t *testing.T) {
+	if _, err := exec.LookPath("gopls"); err != nil {
+		t.Skip("gopls not installed")
+	}
+	root := filepath.Join(t.TempDir(), "示例 #1")
+	if err := os.Mkdir(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, src string) {
+		if err := os.WriteFile(filepath.Join(root, path), []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/demo\n\ngo 1.22\n")
+	write("types.go", "package demo\ntype A struct{}\ntype B struct{}\nfunc (A) Run() {}\nfunc (B) Run() {}\n")
+	good := "package demo\nfunc F(){ _ = \"🌳\"; A{}.Run() }\nfunc G(){ B{}.Run() }\n"
+	write("use.go", good)
+	m := New(root, direct)
+	defer m.Close()
+	query := func(q Query) []Item {
+		t.Helper()
+		items, err := m.Query(t.Context(), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Log(q, items)
+		return items
+	}
+	def := Query{Path: "use.go", Op: "def", Name: "Run", Line: 2}
+	if hits := query(def); len(hits) != 1 || hits[0].Path != "types.go" || hits[0].Line != 4 {
+		t.Fatal(hits)
+	}
+	if hits := query(Query{Path: "types.go", Op: "refs", Name: "A.Run", Line: 4}); len(hits) != 1 || hits[0].Path != "use.go" || hits[0].Line != 2 {
+		t.Fatal(hits)
+	}
+	diag := Query{Path: "use.go", Op: "diagnostics"}
+	write("use.go", strings.Replace(good, "A{}.Run()", "A{}.Missing()", 1))
+	if hits := query(diag); len(hits) == 0 || !strings.Contains(hits[0].Message, "Missing") {
+		t.Fatal(hits)
+	}
+	write("use.go", good)
+	if hits := query(diag); len(hits) != 0 {
+		t.Fatal(hits)
+	}
+	if len(m.clients) != 1 {
+		t.Fatal("client not reused")
+	}
+	m.Close()
+	if _, err := m.Query(t.Context(), def); err == nil {
+		t.Fatal("closed manager accepted request")
+	}
+}
+
+func TestLocate(t *testing.T) {
+	for _, tc := range []struct {
+		src, name string
+		col, want int
+	}{
+		{"🌳 变量.Run()", "Run", 0, 6}, {"aaa a", "a", 0, 4}, {"a a", "a", 0, -1}, {"a a", "a", 3, 2}, {"🌳", "", 2, -1},
+	} {
+		pos, err := locate("line\r\n"+tc.src, Query{Line: 2, Name: tc.name, Column: tc.col})
+		if tc.want < 0 && err == nil || tc.want >= 0 && (err != nil || pos.Character != tc.want || pos.Line != 1) {
+			t.Errorf("%+v: %+v %v", tc, pos, err)
+		}
+	}
+}
+
+func TestLocationResponses(t *testing.T) {
+	root := t.TempDir()
+	uri := fileURI(filepath.Join(root, "a #1.go"))
+	for _, src := range []string{
+		`{"uri":%q,"range":{"start":{"line":2,"character":5}}}`,
+		`[{"targetUri":%q,"targetSelectionRange":{"start":{"line":2,"character":5}}}]`,
+	} {
+		items, err := locations(root, []byte(fmt.Sprintf(src, uri)))
+		if err != nil || len(items) != 1 || items[0].Path != "a #1.go" || items[0].Line != 3 || items[0].Column != 6 {
+			t.Fatal(items, err)
+		}
+	}
+}
+
+func TestBoundaries(t *testing.T) {
+	root := t.TempDir()
+	m := New(root, direct)
+	defer m.Close()
+	for _, path := range []string{"../outside.go", filepath.Join(t.TempDir(), "outside.go"), "foo.unknown"} {
+		if _, err := m.Query(t.Context(), Query{Path: path, Op: "diagnostics"}); err == nil {
+			t.Fatal(path)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	m.busy <- struct{}{}
+	_, err := m.Query(ctx, Query{Path: "a.go", Op: "diagnostics"})
+	<-m.busy
+	if err != context.DeadlineExceeded {
+		t.Fatal(err)
+	}
+}

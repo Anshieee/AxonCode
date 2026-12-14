@@ -165,6 +165,7 @@ var Tools = []Tool{
 			"(注:继承/实现边覆盖 Go 及主流 OOP 语言,空结果会列出已覆盖范围、不代表无关系)" +
 			"\n- 改某符号会牵连哪些下游(影响面/blast radius,传递闭包)→ op=impact(可给 depth)" +
 			"\n- 谁引用/用到了某个名字 → op=refs" +
+			"\n- 精确区分同名符号 → def/refs 加 path+line+name(或 column)，LSP 不可用时给 name 可回退图谱。查编辑后的错误 → diagnostics+path。" +
 			"\n- 按名字找符号、或列某类符号 → op=symbols(可加 kind 过滤)" +
 			"\n- 看一个文件有哪些符号 → op=outline;它 import 了什么 → op=imports(给 path)" +
 			"\n\n**何时不要**:搜的是注释/字符串/任意文本(用 Grep);非代码文件。" +
@@ -173,17 +174,20 @@ var Tools = []Tool{
 		Parameters: ToolParam{
 			Type: "object",
 			Properties: map[string]PropDef{
-				"op":    {Type: "string", Enum: []string{"symbols", "def", "refs", "callers", "callees", "implementers", "subtypes", "supertypes", "impact", "imports", "outline", "reindex"}, Description: "操作类型"},
-				"name":  {Type: "string", Description: "符号名;def/refs/callers/callees/implementers/subtypes/supertypes/impact 必填,支持 \"Type.Method\" 限定名;symbols 作模糊过滤"},
-				"path":  {Type: "string", Description: "outline/imports 用:相对 workspace 的文件路径"},
-				"kind":  {Type: "string", Enum: []string{"func", "method", "type", "var", "const", "field"}, Description: "可选,按符号种类过滤"},
-				"depth": {Type: "integer", Description: "impact 用:传递闭包跳数,默认 3"},
-				"max":   {Type: "integer", Description: "最多返回几条,默认 60"},
+				"op":     {Type: "string", Enum: []string{"symbols", "def", "refs", "callers", "callees", "implementers", "subtypes", "supertypes", "impact", "imports", "outline", "reindex", "diagnostics"}, Description: "操作类型"},
+				"name":   {Type: "string", Description: "符号名;def/refs(给行列时可省略)/callers/callees/implementers/subtypes/supertypes/impact 必填,支持 \"Type.Method\" 限定名;symbols 作模糊过滤"},
+				"path":   {Type: "string", Description: "相对工作区文件路径，outline/imports/diagnostics 必填；def/refs 指定 path 时优先使用 LSP"},
+				"kind":   {Type: "string", Enum: []string{"func", "method", "type", "var", "const", "field"}, Description: "可选,按符号种类过滤"},
+				"line":   {Type: "integer", Description: "def/refs 源码行(从 1 开始)，省略时用图谱在 path 中定位唯一的定义"},
+				"column": {Type: "integer", Description: "符号所在列(UTF-16，从 1 开始)，省略时 name 须在该行唯一"},
+				"depth":  {Type: "integer", Description: "impact 用:传递闭包跳数,默认 3"},
+				"max":    {Type: "integer", Description: "最多返回几条,默认 60"},
 			},
 			Required: []string{"op"},
 		},
-		Executor: CodeGraph,
-		ReadOnly: true,
+		Executor:       CodeGraph,
+		ExecuteContext: codeGraphContext,
+		ReadOnly:       true,
 	},
 	{
 		Name:        "Read",

@@ -170,6 +170,20 @@ Workflow 使用 JavaScript 编排，可放在 `.axoncode/workflows/`。通过 `/
 
 代码图谱提供符号定义、引用、调用方、被调用方、接口实现及影响范围等查询。除 Go 外，还支持 TypeScript、JavaScript、Python、Java、Rust、C、C++、C# 等语言。索引在后台构建，文件变更后按需更新。
 
+**可选的 LSP 语义查询**。在可信项目中，将相应的语言服务器加入 `PATH`。支持 Go（`gopls`）、TypeScript / JavaScript（`typescript-language-server` 和 TypeScript）、Python（`pyright-langserver`）、Rust（`rust-analyzer`）和 C / C++（`clangd`）。AxonCode 按需启动本机进程，不会自动安装。语言服务器可能运行项目的构建工具。Docker 模式禁用宿主机 LSP。
+
+Agent 通过同一个 `CodeGraph` 工具查询。只给名称时沿用图谱；给出文件时可先由图谱定位唯一定义，再由 LSP 区分同名符号。也可以直接指定使用位置。
+
+```json
+{"op":"refs","name":"Manager.Close","path":"internal/lsp/manager.go"}
+{"op":"def","path":"main.go","line":42,"name":"Open"}
+{"op":"diagnostics","path":"main.go"}
+```
+
+行号从 1 开始。同一行有多个同名符号时，用从 1 开始的 UTF-16 列号 `column` 指定位置。LSP 不可用时，带名称的 `def` / `refs` 会注明回退到全局图谱；诊断不可用时返回原因。诊断仅针对指定文件，不能替代构建和测试。
+
+默认首次语义查询后复用该语言服务器，Agent 的 `Write` / `Update` 成功后会尝试附带最多 8 条错误或警告。设 `AXONCODE_LSP=on` 可从首次编辑开始自动检查，设 `AXONCODE_LSP=off` 可完全关闭。自动检查有 3 秒预算，未附带诊断不代表没有错误。
+
 OCR 使用 PaddleOCR 识别图片中的文字。首次使用时下载模型和字典，之后可离线识别；ONNX Runtime 也可能按需下载。OCR 提取的是文字，不能替代完整的多模态视觉理解。
 
 ## 数据存储

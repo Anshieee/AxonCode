@@ -527,7 +527,7 @@ func coreSystemPrompt(workspace, skillCatalog string) string {
 
 # 工具使用
 - 改代码前先 inspect 相关文件、理解上下文,改动最小化。编辑时保持现有风格,不顺手做不相关的重构,默认保持向后兼容(除非用户明确要求)。
-- 查代码符号(函数/类型/方法)的定义、调用关系、实现者、继承请优先用 CodeGraph工具(更准、不误命中注释/字符串)。
+- 查代码符号(函数/类型/方法)的定义、调用关系、实现者、继承请优先用 CodeGraph工具(更准、不误命中注释/字符串)。同名消歧时 def/refs 给 path+line+name 走 LSP；编辑后可用 diagnostics+path 检查并修复错误。
 - 需要用户在**有限、明确的选项**里做选择或拍板时(需求确认、技术选型、A/B 方案、是否包含某功能等),**必须调用 AskUser 工具弹窗让用户勾选**,可一次问多道;不要把选项写成文字列表让用户敲字回复。开放性、需要自由表达的问题才用文字提问。
 - 用户表达**持久性**偏好/约定时(「以后都…」「记住…」「不要再…」「我习惯…」「这个项目用…」),调用 **Remember** 工具写入 AGENTS.md(跨项目的习惯=global,本仓库的约定=project),长期生效;一次性指令不要记。
 
@@ -1727,6 +1727,10 @@ func executeTool(ctx context.Context, tc ToolCall, mode AgentMode, lastFile *str
 	// 唯一收口:所有真正执行的工具(Read/Bash/Grep/WebFetch/MCP 等,主 agent / 子 agent / Explore 都走这里)
 	// 的返回值在进会话历史前统一限幅,防止单条超大结果撑爆上下文(issue #135)。
 	res := runExecutorGuarded(ctx, t, args)
+	if res.Success && (t.Name == "Write" || t.Name == "Update") {
+		path, _ := args["path"].(string)
+		res.Output += tools.EditDiagnostics(ctx, path)
+	}
 	res.Output = clampToolOutput(t.Name, res.Output)
 	return res
 }
@@ -1761,15 +1765,18 @@ var fsToolTimeout = map[string]time.Duration{
 // goroutine 就能写入并退出,不会泄漏(只有真正永不返回的病态 fd 会留一个孤儿 goroutine,
 // 这是无 context 取消能力下可接受的代价——关键是工具循环已经解开了)。
 func runExecutorGuarded(ctx context.Context, t *tools.Tool, args map[string]any) tools.ToolResult {
-	if t.ExecuteContext != nil {
-		return t.ExecuteContext(ctx, args)
+	run := func() tools.ToolResult {
+		if t.ExecuteContext != nil {
+			return t.ExecuteContext(ctx, args)
+		}
+		return t.Executor(args)
 	}
 	d, guarded := fsToolTimeout[t.Name]
 	if !guarded {
-		return t.Executor(args)
+		return run()
 	}
 	done := make(chan tools.ToolResult, 1)
-	go func() { done <- t.Executor(args) }()
+	go func() { done <- run() }()
 	select {
 	case res := <-done:
 		return res

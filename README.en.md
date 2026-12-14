@@ -150,6 +150,12 @@ Use `/mcp-add`, `/mcp-list`, and `/mcp-delete` to manage MCP servers. Place Skil
 
 The code graph queries definitions, references, callers, callees, implementations, and impact. Besides Go, it supports TypeScript, JavaScript, Python, Java, Rust, C, C++, C#, and other languages. Indexing runs in the background and updates on demand after changes.
 
+**Optional LSP support.** Put `gopls`, `typescript-language-server` (with TypeScript), `pyright-langserver`, `rust-analyzer` or `clangd` on your PATH. Use trusted projects only, since servers may invoke build tools. Docker mode disables host LSP.
+
+In `CodeGraph`, name-only queries use the graph. For precise `def` or `refs`, supply `path` and `name` to resolve a unique definition, or specify `path`, `line` and either `name` or `column` at a use site. Lines and UTF-16 columns start at 1. Named queries indicate when they fall back to graph results. Use `diagnostics` with `path` to check one file.
+
+Servers start on the first semantic query. Agent writes and edits then report up to eight errors or warnings when available within three seconds. Set `AXONCODE_LSP=on` to start checks on the first edit, or `AXONCODE_LSP=off` to disable LSP.
+
 OCR uses PaddleOCR to extract text from images. It downloads models and dictionaries on first use and can then work offline; ONNX Runtime may also be downloaded on demand. OCR extracts text and does not provide full multimodal visual understanding.
 
 ## Data storage

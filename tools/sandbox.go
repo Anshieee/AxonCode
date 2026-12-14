@@ -35,7 +35,14 @@ var sandboxMode atomic.Value // SandboxMode
 func init() { sandboxMode.Store(SandboxNative) }
 
 // SetSandboxMode 设置当前沙箱模式。
-func SetSandboxMode(m SandboxMode) { sandboxMode.Store(m) }
+func SetSandboxMode(m SandboxMode) {
+	semantic.Lock()
+	defer semantic.Unlock()
+	if CurrentSandboxMode() != m {
+		closeServersLocked()
+		sandboxMode.Store(m)
+	}
+}
 
 // CurrentSandboxMode 返回当前沙箱模式(默认 native)。
 func CurrentSandboxMode() SandboxMode {

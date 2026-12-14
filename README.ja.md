@@ -150,6 +150,10 @@ Workflow は JavaScript で記述し、`.axoncode/workflows/` に保存できま
 
 コードグラフは定義、参照、呼び出し元・先、実装、影響範囲を検索します。Go のほか TypeScript、JavaScript、Python、Java、Rust、C、C++、C# などに対応。インデックスはバックグラウンドで作成し、変更後は必要に応じて更新します。
 
+任意の LSP 連携には `gopls`、`typescript-language-server`（TypeScript が必要）、`pyright-langserver`、`rust-analyzer`、`clangd` を PATH に追加します。ビルドツールが実行される場合があるため、信頼できるプロジェクトで使用してください。Docker モードでは無効です。
+
+`CodeGraph` の `def` / `refs` に `path`、`line`、`name` または `column`（行と UTF-16 列は 1 始まり）を指定して位置を検索できます。`diagnostics` と `path` でファイルを診断します。通常は最初の LSP 問い合わせ後に編集時の診断が始まります。`AXONCODE_LSP=on` で最初の編集から診断し、`AXONCODE_LSP=off` で LSP を無効にできます。
+
 OCR は PaddleOCR で画像内の文字を抽出します。初回にモデルと辞書をダウンロードし、その後はオフラインで使用できます。ONNX Runtime も必要に応じてダウンロードされます。OCR は文字を抽出するもので、完全なマルチモーダル画像理解ではありません。
 
 ## データ保存

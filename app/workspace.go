@@ -96,6 +96,7 @@ func Open(models agent.ModelConfig) (*Workspace, error) {
 
 func (w *Workspace) Close() {
 	w.Service.Close()
+	tools.CloseLSP()
 	tools.StopSandboxContainer()
 }
 
