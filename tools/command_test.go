@@ -128,14 +128,25 @@ func TestRunCommand_ExplicitBackgroundUnchanged(t *testing.T) {
 	}
 }
 
+// These fixtures require a child that outlives its parent shell. With bwrap's
+// PID namespace the child can be reaped on shell exit, closing the pipe.
+// Use the host shell only for these fixed commands and restore the prior mode.
+func useOrphanShellFixture(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell background jobs")
+	}
+	mode := CurrentSandboxMode()
+	t.Cleanup(func() { SetSandboxMode(mode) })
+	SetSandboxMode(SandboxOff)
+	withShortAutoBgBudget(t, 100*time.Millisecond)
+}
+
 // issue #20 同形:命令用 `&` 把常驻进程丢后台,父 shell 立刻退出但子进程继承 stdout/stderr 管道。
 // 现在的处理:父进程退出后管道仍未 EOF(子进程占着)→ readerDrainGrace 内切到后台返回句柄,
 // 既不卡到 timeout,也不傻等满 autoBackgroundBudget。确认不会再 60s 卡死。
 func TestRunCommand_Issue20_ShellBackgroundedDoesNotHang(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("issue #20 是 Linux/WSL,用 sh 语法构造,Windows 跳过")
-	}
-	withShortAutoBgBudget(t, 100*time.Millisecond)
+	useOrphanShellFixture(t)
 
 	start := time.Now()
 	// 后台跑 2s 的子 shell,父 shell 立刻退出但子 shell 继承管道 —— 完美复刻 issue #20 的卡死形态。
@@ -169,10 +180,7 @@ func TestRunCommand_Issue20_ShellBackgroundedDoesNotHang(t *testing.T) {
 // 必须真正杀掉那个后台子进程。曾经的 bug:父 shell 成僵尸 → Getpgid 返回 ESRCH →
 // killProc 误判"已结束"放过孤儿 → 端口/资源泄漏。
 func TestRunCommand_Issue20_KillBashReallyKillsOrphan(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("issue #20 是 Linux/WSL,Windows 跳过")
-	}
-	withShortAutoBgBudget(t, 100*time.Millisecond)
+	useOrphanShellFixture(t)
 
 	// 唯一的 sleep 时长当 marker,便于 pgrep 在进程命令行里精确核实它死没死。
 	const marker = "64.242242"
