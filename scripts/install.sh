@@ -2,7 +2,7 @@
 # axoncode one-click installer
 #
 # Usage:
-#   Set AXONCODE_OWNER for your repository before installing a release.
+#   Default repository: Lzcwbcgs/AxonCode
 #   bash scripts/install.sh [--version vX.Y.Z] [--prefix ~/.local] [--from-source]
 #
 # 默认:从 GitHub Releases 拉取最新预编译二进制到 ~/.local/bin/axoncode,并把 ~/.local/bin
@@ -18,7 +18,7 @@ set -euo pipefail
 #     curl -fsSL <install.sh> | SOURCE=gitee bash
 #   OWNER/REPO 可用 AXONCODE_OWNER/AXONCODE_REPO 覆盖(两边仓库名不同的话)。
 # ---------------------------------------------------------------------------
-OWNER="${AXONCODE_OWNER:-}"
+OWNER="${AXONCODE_OWNER:-Lzcwbcgs}"
 REPO="${AXONCODE_REPO:-AxonCode}"
 BIN_NAME="axoncode"
 
@@ -68,7 +68,7 @@ step()    { echo -e "\n${BOLD}${BLUE}==>${RESET}${BOLD} $*${RESET}"; }
 # 参数
 # ---------------------------------------------------------------------------
 VERSION=""
-PREFIX="$HOME/.local"
+PREFIX=""
 FROM_SOURCE=false
 
 while [ $# -gt 0 ]; do
@@ -135,11 +135,7 @@ case "$(uname -m)" in
     *) error "Unsupported arch: $(uname -m)"; exit 1 ;;
 esac
 
-# 兼容性:Windows arm64 当前不出包(goreleaser 里 ignored),硬塞会 404
-if [ "$OS" = "windows" ] && [ "$ARCH" = "arm64" ]; then
-    error "Windows arm64 暂未发布预编译二进制。请用 --from-source 自行编译。"
-    exit 1
-fi
+
 
 success "Platform: ${OS}/${ARCH}"
 
@@ -152,16 +148,7 @@ success "Platform: ${OS}/${ARCH}"
 # ---------------------------------------------------------------------------
 if [ "$OS" = "linux" ] && { [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; }; then
     warn "检测到 musl libc(Alpine 等):axoncode 预编译二进制为 glibc 动态链接,需 glibc 兼容层才能运行。"
-    if command -v apk &>/dev/null; then
-        info "安装兼容层:apk add gcompat libc6-compat"
-        if apk add --no-cache gcompat libc6-compat >/dev/null 2>&1; then
-            success "已安装 gcompat + libc6-compat"
-        else
-            warn "自动安装失败(可能非 root / 无网络)。请手动执行:  apk add gcompat libc6-compat"
-        fi
-    else
-        warn "未找到 apk。请用所在发行版的包管理器安装 glibc 兼容层(Alpine:apk add gcompat libc6-compat)。"
-    fi
+    info "请先用系统包管理器安装兼容层，例如 Alpine 的 gcompat。"
 fi
 
 # ---------------------------------------------------------------------------
@@ -182,6 +169,18 @@ need() {
 need curl
 need tar
 
+install_binary() {
+    mkdir -p "$BIN_DIR"
+    local staged
+    staged=$(mktemp "$BIN_DIR/.axoncode.XXXXXXXX")
+    if ! install -m 0755 "$1" "$staged" || ! "$staged" --version; then
+        rm -f "$staged"
+        exit 1
+    fi
+    mv -f "$staged" "$BIN_DIR/$BIN_NAME"
+    success "Installed: $BIN_DIR/$BIN_NAME"
+}
+
 if [ "$FROM_SOURCE" = true ]; then
     need git
     need go
@@ -201,9 +200,7 @@ if [ "$FROM_SOURCE" = true ]; then
     info "Running go build..."
     BUILTIN_VER=$(date +%Y%m%d%H%M%S)  # 注入内嵌 skill 版本号,触发安装后自动刷新
     (cd "$TMPDIR/${REPO}" && go build -trimpath -ldflags="-s -w -X axoncode/skill.builtinVersion=${BUILTIN_VER}" -o "$BIN_NAME" .)
-    mkdir -p "$BIN_DIR"
-    install -m 0755 "$TMPDIR/${REPO}/${BIN_NAME}" "$BIN_DIR/${BIN_NAME}"
-    success "Built and installed: $BIN_DIR/$BIN_NAME"
+    install_binary "$TMPDIR/${REPO}/${BIN_NAME}"
 else
     # ---------------------------------------------------------------------------
     # Step 3b: 解析版本(--version 优先,否则查 latest)
@@ -229,6 +226,7 @@ else
             exit 1
         fi
     fi
+    [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { error "Invalid tag: $VERSION"; exit 1; }
     success "Version: ${VERSION}"
 
     # ---------------------------------------------------------------------------
@@ -256,31 +254,19 @@ else
     fi
     success "Downloaded: $(du -h "$TMPDIR/$ASSET" | awk '{print $1}')"
 
-    # 校验和(可选,有的话比对)
-    if curl -fsSL "${DL_BASE}/${VERSION}/checksums.txt" \
-            -o "$TMPDIR/checksums.txt" 2>/dev/null; then
-        info "Verifying checksum..."
-        EXPECTED=$(grep " ${ASSET}\$" "$TMPDIR/checksums.txt" | awk '{print $1}')
-        if [ -n "$EXPECTED" ]; then
-            if command -v sha256sum &>/dev/null; then
-                ACTUAL=$(sha256sum "$TMPDIR/$ASSET" | awk '{print $1}')
-            elif command -v shasum &>/dev/null; then
-                ACTUAL=$(shasum -a 256 "$TMPDIR/$ASSET" | awk '{print $1}')
-            else
-                warn "未找到 sha256sum/shasum,跳过校验"
-                ACTUAL="$EXPECTED"
-            fi
-            if [ "$ACTUAL" != "$EXPECTED" ]; then
-                error "校验失败: 期望 $EXPECTED, 实际 $ACTUAL"
-                exit 1
-            fi
-            success "Checksum OK"
-        else
-            warn "checksums.txt 里没找到 ${ASSET},跳过校验"
-        fi
+    curl -fsSL "$DL_BASE/$VERSION/checksums.txt" -o "$TMPDIR/checksums.txt"
+    EXPECTED=$(awk -v name="$ASSET" 'NF == 2 && ($2 == name || $2 == "*" name) {print $1}' "$TMPDIR/checksums.txt")
+    if command -v sha256sum >/dev/null; then
+        ACTUAL=$(sha256sum < "$TMPDIR/$ASSET" | awk '{print $1}')
     else
-        warn "未拉到 checksums.txt,跳过校验"
+        need shasum
+        ACTUAL=$(shasum -a 256 < "$TMPDIR/$ASSET" | awk '{print $1}')
     fi
+    if ! [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]] || [ "$ACTUAL" != "$EXPECTED" ]; then
+        error "Missing, duplicate or incorrect SHA256 for $ASSET"
+        exit 1
+    fi
+    success "Checksum OK"
 
     info "Extracting..."
     if [ "$EXT" = "tar.gz" ]; then
@@ -293,10 +279,6 @@ else
     # 找解压出的二进制(goreleaser 的 archive 把二进制放在根)
     BIN_SRC="$TMPDIR/$BIN_NAME"
     [ "$OS" = "windows" ] && BIN_SRC="$TMPDIR/${BIN_NAME}.exe"
-    if [ ! -f "$BIN_SRC" ]; then
-        # 兜底:递归找一下
-        BIN_SRC=$(find "$TMPDIR" -maxdepth 2 -type f -name "${BIN_NAME}*" | head -1)
-    fi
     if [ -z "$BIN_SRC" ] || [ ! -f "$BIN_SRC" ]; then
         error "解压后未找到 ${BIN_NAME} 可执行文件"
         exit 1
@@ -307,14 +289,7 @@ else
     # ---------------------------------------------------------------------------
     step "Installing to ${BIN_DIR}"
 
-    mkdir -p "$BIN_DIR"
-    # 备份旧二进制(如果有),便于回滚
-    if [ -f "$BIN_DIR/$BIN_NAME" ]; then
-        info "备份现有 ${BIN_NAME} 到 ${BIN_DIR}/${BIN_NAME}.bak"
-        mv -f "$BIN_DIR/$BIN_NAME" "$BIN_DIR/${BIN_NAME}.bak"
-    fi
-    install -m 0755 "$BIN_SRC" "$BIN_DIR/$BIN_NAME"
-    success "Installed: $BIN_DIR/$BIN_NAME"
+    install_binary "$BIN_SRC"
 fi
 
 # ---------------------------------------------------------------------------
@@ -322,6 +297,7 @@ fi
 # `axoncode upgrade` / 应用内升级检查据此决定回 GitHub 还是 Gitee(查版本 API + 重跑哪个源的脚本)。
 # 用独立的纯文本标记文件,免去在 shell 里合并 meta.json(没 jq 也能 echo 一行)。
 # ---------------------------------------------------------------------------
+printf '1\n' > "$BIN_DIR/$BIN_NAME.managed"
 mkdir -p "$HOME/.axoncode"
 printf '%s\n' "$SOURCE" > "$HOME/.axoncode/.upgrade_source"
 
@@ -331,7 +307,7 @@ printf '%s\n' "$SOURCE" > "$HOME/.axoncode/.upgrade_source"
 step "Setting up shell PATH"
 
 # 已经在 PATH 里就跳
-if echo ":$PATH:" | grep -q ":$BIN_DIR:"; then
+if [[ ":$PATH:" == *":$BIN_DIR:"* ]]; then
     success "${BIN_DIR} 已在 PATH"
 else
     # 选 rc 文件。两步走:
@@ -340,13 +316,14 @@ else
     # 为什么需要 (2):旧逻辑"文件不存在就跳过"会让"只有 .zprofile、没 .zshrc"的 Mac(Homebrew
     # 引导只建 .zprofile)一个 rc 都写不到 → axoncode 装了却不在 PATH。而且 .zprofile 只在登录 shell 读,
     # tmux / 子 shell / 手敲 zsh 这类非登录交互只读 .zshrc —— 所以落点必须是覆盖全交互场景的 .zshrc。
-    LINE='export PATH="'"$BIN_DIR"':$PATH"'
+    printf -v quoted_dir '%q' "$BIN_DIR"
+    LINE="export PATH=$quoted_dir:\$PATH"
     append_rc() {
         local rc="$1"
         # 注意:必须 return 0。裸 return 会带回上一条命令([ -f ])的退出码,
         # 文件不存在时即 1,在 set -e 下会让整个安装在第一个不存在的 rc 处中止。
         [ -f "$rc" ] || return 0
-        if grep -Fq "$BIN_DIR" "$rc"; then
+        if grep -Fq "$LINE" "$rc"; then
             info "PATH 已在 $(basename "$rc") 配过"
             return 0
         fi
@@ -356,7 +333,7 @@ else
     # 缺则创建:保证这个 rc 一定拿到 PATH。
     ensure_rc() {
         local rc="$1"
-        if [ -f "$rc" ] && grep -Fq "$BIN_DIR" "$rc"; then
+        if [ -f "$rc" ] && grep -Fq "$LINE" "$rc"; then
             info "PATH 已在 $(basename "$rc") 配过"
             return 0
         fi
@@ -376,7 +353,13 @@ else
     #   fish → 交给下面的 config.fish 专段(语法不同)
     case "$(basename "${SHELL:-sh}")" in
         zsh)  ensure_rc "$HOME/.zshrc" ;;
-        bash) ensure_rc "$HOME/.bash_profile"; ensure_rc "$HOME/.bashrc" ;;
+        bash)
+            if [ ! -f "$HOME/.bash_profile" ] && [ ! -f "$HOME/.profile" ] && [ ! -f "$HOME/.bash_login" ]; then
+                ensure_rc "$HOME/.bash_profile"
+            fi
+            append_rc "$HOME/.bash_login"
+            ensure_rc "$HOME/.bashrc"
+            ;;
         fish) : ;;
         *)    ensure_rc "$HOME/.profile" ;;
     esac
@@ -385,10 +368,10 @@ else
     FISH_CFG="$HOME/.config/fish/config.fish"
     if [ "$(basename "${SHELL:-sh}")" = fish ] || [ -f "$FISH_CFG" ]; then
         mkdir -p "$(dirname "$FISH_CFG")"
-        if [ -f "$FISH_CFG" ] && grep -Fq "$BIN_DIR" "$FISH_CFG"; then
+        if [ -f "$FISH_CFG" ] && grep -Fq "$quoted_dir" "$FISH_CFG"; then
             info "PATH 已在 config.fish 配过"
         else
-            printf "\n# axoncode\nfish_add_path %s\n" "$BIN_DIR" >> "$FISH_CFG"
+            printf "\n# axoncode\nfish_add_path %s\n" "$quoted_dir" >> "$FISH_CFG"
             success "已加入 config.fish"
         fi
     fi
@@ -403,7 +386,7 @@ export PATH="$BIN_DIR:$PATH"
 step "Verifying"
 
 if [ -x "$BIN_DIR/$BIN_NAME" ]; then
-    success "$($BIN_DIR/$BIN_NAME --version 2>/dev/null || echo "$BIN_NAME 可执行 (--version 未实现)")"
+    success "$("$BIN_DIR/$BIN_NAME" --version)"
 else
     error "$BIN_DIR/$BIN_NAME 不可执行"
     exit 1
@@ -417,7 +400,7 @@ echo -e "${BOLD}${GREEN}axoncode 安装完成!${RESET}"
 echo ""
 echo "  下一步:"
 echo "    ⚠ 当前 shell 还没拿到新 PATH(子进程改不了父进程环境)。任选其一让它生效:"
-echo "         exec \$SHELL                # 推荐:换个新 shell 替代当前(README 推荐的装命令已自动做这件事)"
+echo "         exec \$SHELL                # 推荐:换个新 shell 替代当前"
 echo "         source ~/.bashrc           # 或:bash 用户重读 rc"
 echo "         source ~/.zshrc            # 或:zsh 用户重读 rc(登录 shell 也可 source ~/.zprofile)"
 echo "         source ~/.config/fish/config.fish   # 或:fish"
@@ -426,5 +409,5 @@ echo "    新开的 terminal 自动生效,不用做任何事。"
 echo ""
 echo "    首次启动会引导你配置 API key(写入 ~/.axoncode/model.yaml)"
 echo ""
-echo "  卸载: rm -f ${BIN_DIR}/${BIN_NAME} && rm -rf ~/.axoncode"
+echo "  卸载请运行 axoncode uninstall"
 echo ""

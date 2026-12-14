@@ -1,46 +1,56 @@
 name: release
 
-# 触发条件:推一个 vX.Y.Z 形式的 tag。
-#
-# 标准发布流程:
-#   git tag v0.1.0
-#   git push origin v0.1.0
-#
-# 推完 tag 后,本 workflow 自动:
-#   1. checkout
-#   2. 装 Go 1.25
-#   3. 跑 goreleaser:5 平台 cross-compile + 打 tar.gz/zip + 生成 changelog + 发 GitHub Release
-#
-# 不需要任何额外 secret,GITHUB_TOKEN 由 Actions 自动注入。
 on:
+  workflow_dispatch:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
-  contents: write # 发 Release 需要
+  contents: read
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          # goreleaser 算 changelog 需要完整 git 历史
+          go-version-file: go.mod
+      - run: go test -timeout 5m ./...
+      - run: go build -tags no_tui,no_web .
+
+  package:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
           fetch-depth: 0
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
-          cache: true
-
-      - name: Run goreleaser
-        uses: goreleaser/goreleaser-action@v6
+          go-version-file: go.mod
+      - name: Validate release tag
+        if: github.event_name == 'push'
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+      - uses: goreleaser/goreleaser-action@v6
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean
+          args: ${{ github.event_name == 'push' && 'release --clean' || 'release --snapshot --clean' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: axoncode-preview
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/checksums.txt

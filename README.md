@@ -32,7 +32,27 @@ AxonCode 在你的项目目录中运行。你可以用自然语言让它解释�
 - 一个受支持的模型服务及其 API Key。首次使用本地路由和 OCR 时需要联网下载模型。
 - Windows 上，如 ONNX Runtime DLL 初始化失败，请检查与程序架构匹配的 [Microsoft Visual C++ 运行库](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。
 
-### 1. 获取并构建
+### 1. 安装 AxonCode
+
+发布首个稳定版后，可从 [GitHub Releases](https://github.com/Lzcwbcgs/AxonCode/releases/latest) 自动安装。支持 Windows、macOS 和 Linux 的 x64 与 ARM64，使用预编译包无需安装 Go。请先确认信任仓库中的 [PowerShell 脚本](scripts/install.ps1) 或 [Bash 脚本](scripts/install.sh)。
+
+Windows PowerShell
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod https://raw.githubusercontent.com/Lzcwbcgs/AxonCode/main/scripts/install.ps1)))
+```
+
+macOS / Linux
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lzcwbcgs/AxonCode/main/scripts/install.sh | bash
+```
+
+安装器校验发布包的 SHA256，并将程序目录加入当前用户的 PATH。Windows 默认使用 `%LOCALAPPDATA%\Programs\axoncode`，macOS 和 Linux 默认使用 `~/.local/bin`。重新打开终端，运行 `axoncode --version` 验证。
+
+脚本安装的版本支持 `axoncode update`（兼容 `axoncode upgrade`），会重新安装最新稳定版。运行 `axoncode uninstall` 卸载程序，保留 `~/.axoncode` 中的配置和会话。Unix 上共享的 bin 目录会留在 PATH 中。手动解压或自行编译的版本请用原方式管理。
+
+#### 从源码构建（可选）
 
 ```bash
 git clone https://github.com/Lzcwbcgs/AxonCode.git
@@ -55,7 +75,7 @@ go build -o axoncode .
 
 ### 2. 在项目目录启动
 
-可执行文件生成在 AxonCode 源码目录。将它加入 `PATH` 后，在你希望操作的项目目录运行：
+安装后，在要操作的项目目录运行以下命令。
 
 ```bash
 cd /path/to/your/project
@@ -159,6 +179,22 @@ OCR 使用 PaddleOCR 识别图片中的文字。首次使用时下载模型和�
 卸载时删除可执行文件即可。如需同时删除配置和历史记录，请先备份需要的数据，再删除 `~/.axoncode/`。
 
 ## 开发
+
+### 发布版本
+
+在 [Actions → release](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/release.yml) 选择 **Run workflow**，测试通过后可下载 `axoncode-preview` 试用。手动运行不会创建 Release。
+
+正式发布前先确认版本号未使用。以下示例从已提交的 main 发布 `v0.1.0`。
+
+```bash
+git push origin main
+git tag -a v0.1.0 -m "AxonCode v0.1.0"
+git push origin v0.1.0
+```
+
+推送标签会运行 Windows 和 Linux 测试。通过后 GoReleaser 自动发布六个压缩包及 `checksums.txt`。使用 `v0.1.0-rc.1` 这样的标签发布预览版，默认安装器只查询稳定版。需要指定版本时，在仓库根目录运行 `bash scripts/install.sh --version v0.1.0-rc.1` 或 `.\scripts\install.ps1 -Version v0.1.0-rc.1`。发布后在新终端执行 `axoncode --version` 核对版本号和提交。
+
+### 本地测试
 
 ```bash
 go test ./...

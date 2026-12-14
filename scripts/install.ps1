@@ -1,7 +1,7 @@
 # axoncode one-click installer (Windows / PowerShell)
 #
 # Usage:
-#   Set AXONCODE_OWNER for your repository before installing a release.
+#   Default repository: Lzcwbcgs/AxonCode
 #
 # 直接运行(克隆仓库后):
 #   .\scripts\install.ps1
@@ -32,7 +32,7 @@ $ErrorActionPreference = 'Stop'
 $Owner   = $env:AXONCODE_OWNER
 $Repo    = if ($env:AXONCODE_REPO)  { $env:AXONCODE_REPO }  else { 'AxonCode' }
 $BinName = 'axoncode.exe'
-if (-not $Owner) { throw 'Set AXONCODE_OWNER to the account that hosts AxonCode.' }
+if (-not $Owner) { $Owner = 'Lzcwbcgs' }
 
 if (-not $Source) { $Source = 'github' }
 switch ($Source) {
@@ -51,7 +51,7 @@ switch ($Source) {
     }
     default {
         Write-Host "[ERROR] Unknown SOURCE: $Source (用 github 或 gitee)" -ForegroundColor Red
-        exit 1
+        throw "Installation failed"
     }
 }
 
@@ -88,14 +88,10 @@ switch ($archRaw) {
     'ARM64' { $Arch = 'arm64' }
     default {
         Write-Err "Unsupported architecture: $archRaw"
-        exit 1
+        throw "Installation failed"
     }
 }
 
-if ($Arch -eq 'arm64' -and -not $FromSource) {
-    Write-Err "Windows arm64 暂未发布预编译二进制。请加 -FromSource 自行编译,或装 amd64 包走 x64 模拟。"
-    exit 1
-}
 
 Write-Ok "Platform: windows/$Arch"
 
@@ -105,12 +101,32 @@ $BinPath = Join-Path $BinDir $BinName
 # ---------------------------------------------------------------------------
 # Step 2: 工具检查 + 从源码分支
 # ---------------------------------------------------------------------------
+function Install-AxonBinary([string]$File) {
+    $staged = Join-Path $BinDir ("axon-" + [guid]::NewGuid() + ".exe")
+    $backup = "$BinPath.bak"
+    try {
+        Copy-Item -LiteralPath $File -Destination $staged
+        $reported = & $staged --version
+        if ($LASTEXITCODE -ne 0 -or $reported -notlike 'AxonCode *') { throw "Invalid AxonCode executable" }
+        $previous = Test-Path -LiteralPath $BinPath
+        if ($previous) { Move-Item -LiteralPath $BinPath -Destination $backup -Force }
+        try {
+            Move-Item -LiteralPath $staged -Destination $BinPath
+        } catch {
+            if ($previous) { Move-Item -LiteralPath $backup -Destination $BinPath }
+            throw
+        }
+    } finally {
+        Remove-Item -LiteralPath $staged -ErrorAction SilentlyContinue
+    }
+}
+
 if ($FromSource) {
     Write-Step "Building from source"
     foreach ($cmd in @('git', 'go')) {
         if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
             Write-Err "需要 ``$cmd``,请先安装。go: https://go.dev/dl/  git: https://git-scm.com/download/win"
-            exit 1
+            throw "Installation failed"
         }
     }
     $goVer = (& go version) -replace '^go version go([\d.]+).*', '$1'
@@ -120,6 +136,7 @@ if ($FromSource) {
     try {
         Write-Info "Cloning $Owner/$Repo into $tmp..."
         & git clone --depth=1 "https://$GitHost/$Owner/$Repo.git" (Join-Path $tmp $Repo) | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
         Push-Location (Join-Path $tmp $Repo)
         try {
             Write-Info "Running go build..."
@@ -127,7 +144,7 @@ if ($FromSource) {
             & go build -trimpath -ldflags="-s -w -X axoncode/skill.builtinVersion=$builtinVer" -o $BinName .
             if ($LASTEXITCODE -ne 0) { throw "go build failed" }
             New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-            Copy-Item -Force (Join-Path (Get-Location) $BinName) $BinPath
+            Install-AxonBinary (Join-Path (Get-Location) $BinName)
             Write-Ok "Built and installed: $BinPath"
         } finally {
             Pop-Location
@@ -151,13 +168,14 @@ else {
         } catch {
             Write-Err "无法解析最新版本: $($_.Exception.Message)"
             Write-Info "请显式指定: -Version v0.1.0  或  `$env:AXONCODE_VERSION='v0.1.0'"
-            exit 1
+            throw "Installation failed"
         }
     }
     if (-not $Version) {
         Write-Err "未能确定版本号"
-        exit 1
+        throw "Installation failed"
     }
+    if ($Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$') { throw "Invalid tag: $Version" }
     Write-Ok "Version: $Version"
 
     # ---------------------------------------------------------------------------
@@ -183,32 +201,20 @@ else {
         } catch {
             Write-Err "下载失败: $($_.Exception.Message)"
             Write-Info "在浏览器查看可用资产: $ReleasePage/tag/$Version"
-            exit 1
+            throw "Installation failed"
         }
         Write-Ok "Downloaded: $([math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB"
 
-        # 校验 SHA256(可选,无则跳过)
-        try {
-            Invoke-WebRequest -Uri "$DlBase/$Version/checksums.txt" `
-                              -OutFile $sumsPath -UseBasicParsing -ErrorAction Stop
-            $expected = (Get-Content $sumsPath | Select-String -SimpleMatch " $asset" | Select-Object -First 1).Line `
-                            -split '\s+' | Select-Object -First 1
-            if ($expected) {
-                Write-Info "Verifying checksum..."
-                $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-                if ($actual -ne $expected.ToLower()) {
-                    Write-Err "校验失败: 期望 $expected, 实际 $actual"
-                    exit 1
-                }
-                Write-Ok "Checksum OK"
-            } else {
-                Write-WarnMsg "checksums.txt 里没找到 $asset,跳过校验"
-            }
-        } catch {
-            Write-WarnMsg "未拉到 checksums.txt,跳过校验"
+        Invoke-WebRequest -Uri "$DlBase/$Version/checksums.txt" -OutFile $sumsPath -UseBasicParsing -ErrorAction Stop
+        $pattern = '^([a-fA-F0-9]{64})\s+\*?' + [regex]::Escape($asset) + '$'
+        $hashes = @(foreach ($line in Get-Content -LiteralPath $sumsPath) {
+            if ($line -cmatch $pattern) { $Matches[1] }
+        })
+        if ($hashes.Count -ne 1 -or (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $hashes[0]) {
+            throw "Missing, duplicate or incorrect SHA256 for $asset"
         }
+        Write-Ok "Checksum OK"
 
-        # ---------------------------------------------------------------------------
         # Step 5: 解压 + 安装
         # ---------------------------------------------------------------------------
         Write-Step "Installing to $BinDir"
@@ -218,15 +224,11 @@ else {
         $binSrc = Get-ChildItem -Path $extract -Recurse -Filter $BinName -File | Select-Object -First 1
         if (-not $binSrc) {
             Write-Err "解压后未找到 $BinName"
-            exit 1
+            throw "Installation failed"
         }
 
         New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-        if (Test-Path $BinPath) {
-            Write-Info "备份现有 $BinName 到 ${BinName}.bak"
-            Move-Item -Force $BinPath "$BinPath.bak"
-        }
-        Copy-Item -Force $binSrc.FullName $BinPath
+        Install-AxonBinary $binSrc.FullName
         Write-Ok "Installed: $BinPath"
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
@@ -237,6 +239,7 @@ else {
 # Step 5.5: 记录安装来源
 # `axoncode upgrade` / 应用内升级检查据此决定回 GitHub 还是 Gitee(查版本 API + 重跑哪个源的脚本)。
 # ---------------------------------------------------------------------------
+Set-Content -LiteralPath "$BinPath.managed" -Value '1' -Encoding ascii
 $axoncodeDir = Join-Path $env:USERPROFILE '.axoncode'
 New-Item -ItemType Directory -Path $axoncodeDir -Force | Out-Null
 Set-Content -Path (Join-Path $axoncodeDir '.upgrade_source') -Value $Source -Encoding ascii -NoNewline
@@ -255,9 +258,9 @@ if ($userPathDirs -contains $BinDir) {
     $newPath = (@($userPathDirs) + $BinDir) -join ';'
     [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
     Write-Ok "已加入 User PATH(新开终端生效)"
-    # 当前 session 也立即可用
-    $env:Path = "$env:Path;$BinDir"
+    Set-Content -LiteralPath "$BinPath.path-added" -Value '1' -Encoding ascii
 }
+if (($env:Path -split ';') -notcontains $BinDir) { $env:Path = "$BinDir;$env:Path" }
 
 # ---------------------------------------------------------------------------
 # Step 7: 验证
@@ -274,7 +277,7 @@ if (Test-Path $BinPath) {
     }
 } else {
     Write-Err "$BinPath 不存在"
-    exit 1
+    throw "Installation failed"
 }
 
 # ---------------------------------------------------------------------------
@@ -288,5 +291,5 @@ Write-Host "    1. 新开 PowerShell / Windows Terminal(让 PATH 生效)"
 Write-Host "    2. 运行: axoncode"
 Write-Host "       首次启动会引导你配置 API key(写入 %USERPROFILE%\.axoncode\model.yaml)"
 Write-Host ""
-Write-Host "  卸载: Remove-Item -Recurse -Force '$BinDir', `"$env:USERPROFILE\.axoncode`""
+Write-Host "  卸载请运行 axoncode uninstall"
 Write-Host ""

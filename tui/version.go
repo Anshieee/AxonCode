@@ -5,19 +5,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
+	"axoncode/internal/distribution"
+
 	tea "charm.land/bubbletea/v2"
 )
-
-// releaseRepository is set by GoReleaser to the GitHub owner/repo.
-var releaseRepository string
 
 const upgradeCheckTTL = 6 * time.Hour // 缓存 6 小时,避免频繁打 GitHub API
 
@@ -36,7 +31,7 @@ type upgradeCheckResult struct {
 // "是不是有更新版"的信息;不重拉的话发了新版用户重启也不会被提醒,得等 6 小时 TTL。
 func checkForUpgradeCmd(currentVersion string) tea.Cmd {
 	return func() tea.Msg {
-		if releaseRepository == "" {
+		if distribution.Repository == "" || currentVersion == "dev" {
 			return upgradeCheckResult{}
 		}
 		m := metaGet()
@@ -57,28 +52,9 @@ func checkForUpgradeCmd(currentVersion string) tea.Cmd {
 	}
 }
 
-// upgradeSource 返回安装来源:"gitee" 或 "github"(默认)。决定升级检查打哪个 API、
-// `axoncode upgrade` 重跑哪个源的安装脚本。来源由安装脚本(install.sh / install.ps1)在安装
-// 时写入 ~/.axoncode/.upgrade_source(纯文本一行)—— 用独立标记文件而非塞进 meta.json,是为了
-// 避免在 shell 里合并 JSON(没 jq 也能 echo 一行)。读不到或非法值一律按 github。
-func upgradeSource() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "github"
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".axoncode", ".upgrade_source"))
-	if err != nil {
-		return "github"
-	}
-	if strings.TrimSpace(string(data)) == "gitee" {
-		return "gitee"
-	}
-	return "github"
-}
-
 // fetchLatestRelease 拿最新 tag,按安装来源走 GitHub 或 Gitee 的 Releases API。
 func fetchLatestRelease() (string, string, error) {
-	if upgradeSource() == "gitee" {
+	if distribution.Source() == "gitee" {
 		return fetchLatestReleaseGitee()
 	}
 	return fetchLatestReleaseGitHub()
@@ -86,7 +62,7 @@ func fetchLatestRelease() (string, string, error) {
 
 // fetchLatestReleaseGitHub 打 GitHub Releases API 拿最新 tag。3s 超时避免拖累启动。
 func fetchLatestReleaseGitHub() (string, string, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", releaseRepository)
+	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", distribution.Repository)
 	client := &http.Client{Timeout: 3 * time.Second}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -119,7 +95,7 @@ func fetchLatestReleaseGitHub() (string, string, error) {
 // fetchLatestReleaseGitee 打 Gitee v5 OpenAPI 拿最新 tag。Gitee 响应不带 html_url,
 // release 页 URL 自行按 tag 拼(与 install.sh 的 RELEASE_PAGE/tag/ 格式一致)。
 func fetchLatestReleaseGitee() (string, string, error) {
-	url := fmt.Sprintf("https://gitee.com/api/v5/repos/%s/releases/latest", releaseRepository)
+	url := fmt.Sprintf("https://gitee.com/api/v5/repos/%s/releases/latest", distribution.Repository)
 	client := &http.Client{Timeout: 3 * time.Second}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -145,52 +121,11 @@ func fetchLatestReleaseGitee() (string, string, error) {
 	if err := json.Unmarshal(body, &rel); err != nil {
 		return "", "", err
 	}
-	pageURL := fmt.Sprintf("https://gitee.com/%s/releases/tag/%s", releaseRepository, rel.TagName)
+	pageURL := fmt.Sprintf("https://gitee.com/%s/releases/tag/%s", distribution.Repository, rel.TagName)
 	return strings.TrimPrefix(rel.TagName, "v"), pageURL, nil
 }
 
-// upgradeCommand 返回当前平台的一键升级指令。升级方式就是重跑安装脚本 —— 它拉最新预编译
-// 二进制覆盖安装。按安装来源选脚本源:gitee 装的回 Gitee(raw + SOURCE=gitee,让脚本仍从
-// Gitee 下载二进制),否则回 GitHub。Windows 走 PowerShell(install.ps1),其余走 bash。
-func upgradeCommand() string {
-	owner, repo, _ := strings.Cut(releaseRepository, "/")
-	if upgradeSource() == "gitee" {
-		base := fmt.Sprintf("https://gitee.com/%s/raw/main/scripts", releaseRepository)
-		if runtime.GOOS == "windows" {
-			return fmt.Sprintf("$env:AXONCODE_OWNER='%s'; $env:AXONCODE_REPO='%s'; $env:SOURCE='gitee'; irm %s/install.ps1 | iex", owner, repo, base)
-		}
-		return fmt.Sprintf("curl -fsSL %s/install.sh | AXONCODE_OWNER=%s AXONCODE_REPO=%s SOURCE=gitee bash", base, owner, repo)
-	}
-	base := fmt.Sprintf("https://raw.githubusercontent.com/%s/main/scripts", releaseRepository)
-	if runtime.GOOS == "windows" {
-		return fmt.Sprintf("$env:AXONCODE_OWNER='%s'; $env:AXONCODE_REPO='%s'; irm %s/install.ps1 | iex", owner, repo, base)
-	}
-	return fmt.Sprintf("curl -fsSL %s/install.sh | AXONCODE_OWNER=%s AXONCODE_REPO=%s bash", base, owner, repo)
-}
-
-// UpgradeHint 是提醒里展示给用户的升级指令 —— 短到不会折行,拖选粘贴一次就对。
-// 实际干活的是 `axoncode upgrade` 子命令(见 RunUpgrade)。
-const UpgradeHint = "axoncode upgrade"
-
-// RunUpgrade 执行 `axoncode upgrade`:重跑平台对应的安装脚本(从 GitHub Releases 拉最新
-// 二进制覆盖安装)。输出直通终端。供 main.go 在 `axoncode upgrade` 子命令里调用。
-func RunUpgrade() error {
-	if releaseRepository == "" {
-		return fmt.Errorf("AxonCode has no release repository configured in this build")
-	}
-	script := upgradeCommand()
-	fmt.Printf("→ %s\n\n", script)
-	var c *exec.Cmd
-	if runtime.GOOS == "windows" {
-		c = exec.Command("powershell", "-NoProfile", "-Command", script)
-	} else {
-		c = exec.Command("sh", "-c", script)
-	}
-	c.Stdout = os.Stdout
-	c.Stderr = os.Stderr
-	c.Stdin = os.Stdin
-	return c.Run()
-}
+const UpgradeHint = "axoncode update"
 
 // versionNewer 比较两个语义化版本字符串(已去 v 前缀,允许后缀 -rc1 / -beta 等)。
 // latest > current 返回 true。pre-release 后缀走字符串比较,够用即可,不严格遵循 semver。

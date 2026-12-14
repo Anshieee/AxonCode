@@ -46,9 +46,9 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) > 1 && os.Args[1] == "upgrade" {
-		if err := upgrade(); err != nil {
-			fmt.Fprintln(os.Stderr, "升级失败:", err)
+	if len(os.Args) > 1 && (os.Args[1] == "upgrade" || os.Args[1] == "update" || os.Args[1] == "uninstall") {
+		if err := manageInstallation(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
