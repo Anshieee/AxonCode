@@ -5,6 +5,12 @@ import "axoncode/agent"
 // Task records the user's goal and the plan reported by agent/workflow events.
 // A completed turn does not imply external acceptance of its result.
 type Task struct {
+	Mode     agent.AgentMode
+	Required string
+	Attempt  int
+	Verdict  string
+	Workflow bool
+	Children []Child
 	Goal     string
 	Status   string
 	Plan     []agent.PlanItem
@@ -20,10 +26,10 @@ func (s *Service) saveTask() {
 	}
 }
 
-func (s *Service) loadTask() {
+func (s *Service) readTask() Task {
 	var task Task
 	if s.cfg.Session.LoadGob("task.gob", &task) != nil {
-		return
+		return Task{}
 	}
 	if task.Status == "running" {
 		task.Status = "interrupted"
@@ -35,5 +41,6 @@ func (s *Service) loadTask() {
 			}
 		}
 	}
-	s.state.Task = task
+	task.stopChildren()
+	return task
 }

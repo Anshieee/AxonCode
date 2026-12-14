@@ -5,7 +5,7 @@ import (
 	"axoncode/app"
 	"axoncode/runner"
 	"axoncode/session"
-	"axoncode/skill"
+
 	"axoncode/tools"
 	"axoncode/workflow"
 	"context"
@@ -302,8 +302,8 @@ type model struct {
 	// skill 系统:启动时扫 ~/.axoncode/skills/ + session.SkillsDir() 两个目录的 SKILL.md。
 	//   - skillLoader 注入 tools.LoadSkill,LLM 调工具时按名取正文
 	//   - skillCatalog 在 system prompt 里挂"name + description"摘要,引导 LLM 决定要不要 LoadSkill
-	// 进程内不刷新 — 用户增删 skill 后重启 axoncode。
-	skillLoader  *skill.Loader
+	// 安装和删除后由服务推送目录。
+	skillLoader  *app.Skills
 	skillCatalog string
 
 	// workflowLoader 扫 .axoncode/workflows/*.js,/workflow 命令据此加载并跑脚本。
@@ -400,7 +400,7 @@ type model struct {
 	skillAddErr        string
 	skillAddSearching  bool
 	skillAddInstalling bool
-	skillAddResults    []skill.RemoteSkillInfo
+	skillAddResults    []app.RemoteSkill
 	skillAddIdx        int
 	// /skill-delete 弹已装 skill 列表选删,跟原来一致。
 	showSkillDelete bool
@@ -458,9 +458,7 @@ type model struct {
 	// window resize 时新 width 会触发新 renderer 创建,旧的进 cache 但短期不复用 — 不主动清理,
 	// 内存占用极小(每个实例约几 KB,通常活跃 1-2 个 width)。
 	mdRenderers map[int]*glamour.TermRenderer
-
-	srv    listener
-	webURL string
+	webURL      string
 }
 
 // finishInterrupted applies the runtime's cancellation event to terminal state.
@@ -482,7 +480,7 @@ func (m model) finishInterrupted() model {
 	return m
 }
 
-func initialModel(models agent.ModelConfig, needsSetup bool, version string, w *app.Workspace, srv listener, webURL string) model {
+func initialModel(models agent.ModelConfig, needsSetup bool, version string, w *app.Workspace, webURL string) model {
 	vp := viewport.New()
 	vp.MouseWheelDelta = mouseWheelDelta()
 
@@ -581,7 +579,6 @@ func initialModel(models agent.ModelConfig, needsSetup bool, version string, w *
 		skillCatalog:      skillCatalog,
 		workflowLoader:    workflowLoader,
 		service:           w.Service,
-		srv:               srv,
 		webURL:            webURL,
 		inputHistoryIndex: -1,
 	}
@@ -2737,6 +2734,15 @@ func modeNotification(mode agent.AgentMode, modelRole string) string {
 // 异步命令(如 /compact)返回 tea.Cmd 交给 bubbletea 调度。
 func (m *model) handleSlashCommand(input string) tea.Cmd {
 	cmd := strings.ToLower(strings.TrimSpace(input))
+	if fields := strings.Fields(cmd); len(fields) > 0 {
+		switch fields[0] {
+		case "/goal", "/resume", "/agents", "/cancel-agent":
+			if err := m.runtime.Submit(context.Background(), input); err != nil {
+				m.appendChat("System", err.Error())
+			}
+			return nil
+		}
+	}
 	if strings.HasPrefix(cmd, "/model") { // 带参数,单独解析
 		return m.handleModelCommand(cmd)
 	}
@@ -3277,10 +3283,10 @@ func (m *model) skillsListMessage() string {
 	if m.skillLoader == nil {
 		return "skill 系统未启用"
 	}
-	metas := m.skillLoader.List()
+	metas, dirs := m.skillLoader.Available()
 	if len(metas) == 0 {
 		var dirsBlock strings.Builder
-		for _, d := range m.skillLoader.AllDirs() {
+		for _, d := range dirs {
 			fmt.Fprintf(&dirsBlock, "  - %s\n", d)
 		}
 		return "暂无 skill。在以下任一目录创建 <name>/SKILL.md 即可:\n" +

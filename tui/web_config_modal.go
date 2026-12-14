@@ -1,8 +1,8 @@
 package tui
 
 import (
+	"axoncode/app"
 	"fmt"
-	"net"
 	"strconv"
 	"strings"
 
@@ -30,30 +30,19 @@ func (m *model) openWebConfigModal() {
 // submitWebConfig 解析 "<IP> [端口]",校验后写入 meta.json,并热重绑 web 服务、立刻显示新地址。
 // 成功关弹窗;失败留 webConfigErr 重试。
 func (m *model) submitWebConfig() {
-	fields := strings.Fields(m.webConfigInput.Value())
-	host, port := "", 0
-	if len(fields) >= 1 {
-		host = fields[0]
-	}
-	if len(fields) >= 2 {
-		p, err := strconv.Atoi(fields[1])
-		if err != nil || p < 0 || p > 65535 {
-			m.webConfigErr = T("web.config.err.port")
-			return
-		}
-		port = p
-	}
-	// host 允许:空(=默认 127.0.0.1 仅本机)、localhost、合法 IP(含 0.0.0.0)。
-	if host != "" && host != "localhost" && net.ParseIP(host) == nil {
+	url, host, port, err := m.runtime.ConfigureDashboard(m.webConfigInput.Value())
+	switch err {
+	case nil:
+	case app.ErrHost:
 		m.webConfigErr = T("web.config.err.host")
 		return
+	case app.ErrPort:
+		m.webConfigErr = T("web.config.err.port")
+		return
+	default:
+		m.webConfigErr = fmt.Sprintf(T("web.config.relisten_failed"), err.Error())
+		return
 	}
-
-	metaUpdate(func(mm *meta) {
-		mm.WebHost = host
-		mm.WebPort = port
-	})
-
 	m.showWebConfig = false
 	m.webConfigErr = ""
 	m.webConfigInput.Blur()
@@ -69,16 +58,11 @@ func (m *model) submitWebConfig() {
 	}
 	m.appendChat("System", fmt.Sprintf(T("web.config.saved"), shownHost, portText))
 
-	// web 面板开着 → 热重绑到新地址,立刻显示新 URL;关着 → 仅保存,下次启动生效。
-	if m.srv != nil {
-		if url, err := m.srv.Relisten(host, port); err == nil {
-			m.webURL = url
-			m.appendChat("System", fmt.Sprintf(T("web.ready"), url))
-			if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() {
-				m.appendChat("System", T("web.ready.lan"))
-			}
-		} else {
-			m.appendChat("System", fmt.Sprintf(T("web.config.relisten_failed"), err.Error()))
+	if url != "" {
+		m.webURL = url
+		m.appendChat("System", fmt.Sprintf(T("web.ready"), url))
+		if webURLExposed(url) {
+			m.appendChat("System", T("web.ready.lan"))
 		}
 	}
 }

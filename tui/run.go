@@ -8,13 +8,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-type listener interface {
-	Relisten(string, int) (string, error)
-}
-
-func Run(w *app.Workspace, needsSetup bool, version string, srv listener, url string) error {
+func Run(w *app.Workspace, needsSetup bool, version string, url string) error {
 	os.Stderr.Write([]byte("\x1b[3J"))
-	m := initialModel(w.Models, needsSetup, version, w, srv, url)
+	m := initialModel(w.Models, needsSetup, version, w, url)
 	sub := w.Subscribe()
 	defer sub.Close()
 	m.updates = sub

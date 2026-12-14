@@ -86,7 +86,7 @@ func TestStartupRestoresLegacyJSONLThroughSessionPicker(t *testing.T) {
 		t.Fatal(openErr)
 	}
 	defer runtime.Close()
-	m := initialModel(agent.ModelConfig{}, false, "test", runtime, nil, "")
+	m := initialModel(agent.ModelConfig{}, false, "test", runtime, "")
 	if !m.pendingNewConv || len(m.history) != 0 {
 		t.Fatal("legacy history should be preserved behind the clean startup screen")
 	}

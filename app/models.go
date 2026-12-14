@@ -76,3 +76,41 @@ func (s *Service) SetReasoning(role, field, value string) (agent.ModelConfig, er
 	s.cfg.Models = next
 	return next, nil
 }
+
+// ProviderChoices keeps preset entries separate from user-editable archives.
+func ProviderChoices() ([]string, int) {
+	choices := append([]string(nil), config.ProviderOptions...)
+	split := len(choices)
+	names, _ := config.ProviderNames()
+	for _, name := range names {
+		if !config.IsPresetProvider(name) {
+			choices = append(choices, name)
+		}
+	}
+	return choices, split
+}
+func ArchivedProvider(name string) (*config.Config, bool, error) {
+	return config.LoadProvider(config.NormalizeProviderName(name))
+}
+func DeleteArchivedProvider(name string) error {
+	if config.IsPresetProvider(name) {
+		return errors.New("预设供应商不可删除")
+	}
+	return config.DeleteProvider(name)
+}
+func ProvidersFor(models agent.ModelConfig) ([]string, int, error) {
+	names, err := config.ProviderNames()
+	if err != nil {
+		return nil, 0, err
+	}
+	entries, err := config.LoadProviders()
+	if err != nil {
+		return nil, 0, err
+	}
+	for i, name := range names {
+		if c, ok := entries[name]; ok && c.Flash.Model == models.Flash.Model && c.Pro.Model == models.Pro.Model && c.Flash.BaseURL == models.Flash.BaseURL && c.Pro.BaseURL == models.Pro.BaseURL {
+			return names, i, nil
+		}
+	}
+	return names, 0, nil
+}

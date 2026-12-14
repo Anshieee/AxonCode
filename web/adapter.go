@@ -16,6 +16,9 @@ import (
 // Bind connects HTTP handlers directly to the workspace. No terminal is required.
 func (srv *Server) Bind(w *app.Workspace) func() {
 	h := srv.hub
+	if w.Skills != nil {
+		srv.skills = w.Skills
+	}
 	report := func(err error) {
 		if err != nil {
 			h.Broadcast(Event{Kind: "notice", Text: err.Error()})
@@ -62,6 +65,8 @@ func (srv *Server) Bind(w *app.Workspace) func() {
 
 func (h *Hub) project(u app.Update) {
 	switch u.Kind {
+	case "skills":
+		return
 	case "started":
 		h.Broadcast(Event{Kind: "user_message", Text: u.Input.Text})
 	case "event":

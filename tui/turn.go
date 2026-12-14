@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"axoncode/agent"
@@ -33,6 +34,13 @@ func (m *model) syncState(st app.State) {
 
 func (m model) enqueue(raw string) (model, tea.Cmd) {
 	text := normalizeNewlines(expandPastedTextRefs(raw, m.pastedTexts))
+	if fields := strings.Fields(text); len(fields) > 0 {
+		switch strings.ToLower(fields[0]) {
+		case "/agents", "/cancel-agent", "/goal", "/resume":
+			cmd := m.handleSlashCommand(text)
+			return m, cmd
+		}
+	}
 	if _, err := m.service.Send(context.Background(), app.Input{Text: text, Draft: raw}); err != nil {
 		m.appendChat("System", err.Error())
 	}
@@ -134,6 +142,8 @@ func (m model) project(u app.Update) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.Update(event.Message)
+	case "skills":
+		m.skillCatalog = u.Text
 	case "queued":
 		m.queuedInput = u.Queue
 	case "compacting":

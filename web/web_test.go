@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -464,5 +465,43 @@ func postJSON(t *testing.T, url string, body map[string]any) {
 	resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		t.Fatalf("post %s status %d", url, resp.StatusCode)
+	}
+}
+
+func TestRelistenKeepsPreviousListenerOnFailure(t *testing.T) {
+	srv := NewServer(NewHub("mock", "", "", "zh"))
+	url, err := srv.Listen("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go srv.Serve()
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	if _, err = srv.Relisten("127.0.0.1", occupied.Addr().(*net.TCPAddr).Port); err == nil {
+		t.Fatal("expected port conflict")
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	check := func(endpoint string) {
+		t.Helper()
+		resp, err := client.Get(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatal(resp.StatusCode)
+		}
+	}
+	check(url)
+	for range 4 {
+		next, err := srv.Relisten("127.0.0.1", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(next)
 	}
 }

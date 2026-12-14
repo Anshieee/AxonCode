@@ -280,7 +280,7 @@ func TestCleanStartupNoHistoryOrModeSpam(t *testing.T) {
 		t.Fatal(openErr)
 	}
 	defer runtime.Close()
-	m := initialModel(models, false, "0.4.2", runtime, nil, "")
+	m := initialModel(models, false, "0.4.2", runtime, "")
 	wm, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
 	m = wm.(model)
 

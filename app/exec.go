@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"os"
+	"strings"
 
 	"axoncode/agent"
 	"axoncode/runner"
@@ -17,7 +18,16 @@ func Execute(ctx context.Context, cfg agent.ModelConfig, prompt string, write fu
 	defer svc.Close()
 	sub := svc.Subscribe()
 	defer sub.Close()
-	if _, err := svc.Send(ctx, Input{Text: prompt}); err != nil {
+	in := Input{Text: prompt}
+	if strings.HasPrefix(prompt, "/goal ") {
+		var err error
+		in, err = ParseGoal(prompt)
+		if err != nil {
+			return err
+		}
+	}
+	var buf strings.Builder
+	if _, err := svc.Send(ctx, in); err != nil {
 		return err
 	}
 	for {
@@ -27,10 +37,21 @@ func Execute(ctx context.Context, cfg agent.ModelConfig, prompt string, write fu
 		}
 		switch msg := u.Event.Message.(type) {
 		case agent.TokenMsg:
-			write(string(msg))
+			if in.Required != "" {
+				buf.WriteString(string(msg))
+			} else {
+				write(string(msg))
+			}
 		case agent.StreamErrMsg:
+			if u.Retrying {
+				buf.Reset()
+				continue
+			}
 			return msg.Err
 		case agent.StreamDoneMsg:
+			if buf.Len() > 0 {
+				write(buf.String())
+			}
 			return nil
 		}
 	}

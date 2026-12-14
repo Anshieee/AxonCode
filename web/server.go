@@ -11,19 +11,22 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"axoncode/app"
 	"axoncode/mcp"
-	"axoncode/skill"
 )
 
 // Server 是本地 web dashboard 的 HTTP 服务。默认绑 127.0.0.1(仅本机),带随机 token 防未授权访问。
 // 可由调用方指定绑定地址(如 0.0.0.0)对外暴露 —— 见 Listen 的安全说明。
 type Server struct {
-	hub   *Hub
-	token string
-	ln    net.Listener
-	srv   *http.Server
+	mu     sync.Mutex
+	skills *app.Skills
+	hub    *Hub
+	token  string
+	ln     net.Listener
+	srv    *http.Server
 
 	// 回调:浏览器提交输入 / review 确认时触发。由调用方注入。
 	OnInput     func(text string)
@@ -53,7 +56,7 @@ type Server struct {
 
 // NewServer 创建 Server,token 先随机兜底(可被 SetToken 覆盖成 session 固定令牌)。
 func NewServer(hub *Hub) *Server {
-	return &Server{hub: hub, token: randomToken()}
+	return &Server{skills: &app.Skills{}, hub: hub, token: randomToken()}
 }
 
 // SetToken 用一个固定令牌覆盖随机令牌(空串忽略)。须在 Listen 前调用,返回的 URL 才带该令牌。
@@ -71,6 +74,12 @@ func (s *Server) SetToken(t string) {
 // 令牌在 URL 里。host 设成 0.0.0.0 或某网卡 IP 会把它暴露到局域网/公网,仅应在可信网络这么做。
 // 默认 127.0.0.1 不对外。
 func (s *Server) Listen(host string, port int) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listen(host, port)
+}
+
+func (s *Server) listen(host string, port int) (string, error) {
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -80,7 +89,7 @@ func (s *Server) Listen(host string, port int) (string, error) {
 	}
 	s.ln = ln
 	actual := ln.Addr().(*net.TCPAddr).Port
-	return fmt.Sprintf("http://%s:%d/?t=%s", displayHost(host), actual, s.token), nil
+	return fmt.Sprintf("http://%s/?t=%s", net.JoinHostPort(displayHost(host), strconv.Itoa(actual)), s.token), nil
 }
 
 // displayHost 把绑定地址转成给用户点击的 URL host:通配地址(0.0.0.0 / ::)解析成本机第一个
@@ -154,25 +163,45 @@ func selectHostIP(addrs []net.Addr) string {
 	return "127.0.0.1"
 }
 
-// Relisten 关掉当前监听,在新的 host:port 重新监听并起服务,返回新访问 URL。
-// token / hub 不变(已打开的浏览器刷新即可继续用)。供 /web-config 改完配置后热生效,免重启。
+// Relisten binds first so a port conflict leaves the existing URL usable.
 func (s *Server) Relisten(host string, port int) (string, error) {
-	if s.srv != nil {
-		_ = s.srv.Close() // 关旧 http.Server,旧 Serve goroutine 随之返回
-		s.srv = nil
-	} else if s.ln != nil {
-		_ = s.ln.Close()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, previous := s.ln, s.srv
+	if old != nil && port != 0 {
+		addr := old.Addr().(*net.TCPAddr)
+		if addr.Port == port && (host == addr.IP.String() || host == "localhost" && addr.IP.IsLoopback() || host == "" && addr.IP.String() == "127.0.0.1") {
+			return fmt.Sprintf("http://%s/?t=%s", net.JoinHostPort(displayHost(addr.IP.String()), strconv.Itoa(port)), s.token), nil
+		}
 	}
-	url, err := s.Listen(host, port)
+	url, err := s.listen(host, port)
 	if err != nil {
 		return "", err
 	}
-	go func() { _ = s.Serve() }()
+	if previous != nil {
+		_ = previous.Close()
+	}
+	if old != nil {
+		_ = old.Close()
+	}
+	s.srv = s.httpServer()
+	go serve(s.srv, s.ln)
 	return url, nil
 }
 
-// Serve 启动 HTTP 服务(阻塞)。通常放进 goroutine。Close 后返回。
 func (s *Server) Serve() error {
+	s.mu.Lock()
+	if s.ln == nil || s.srv != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	s.srv = s.httpServer()
+	srv, ln := s.srv, s.ln
+	s.mu.Unlock()
+	return serve(srv, ln)
+}
+
+func (s *Server) httpServer() *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/events", s.handleEvents)
@@ -201,8 +230,11 @@ func (s *Server) Serve() error {
 	mux.HandleFunc("/api/skill-install", s.handleSkillInstall)
 	mux.HandleFunc("/api/skill-install-source", s.handleSkillInstallSource)
 	mux.HandleFunc("/api/skill-delete", s.handleSkillDelete)
-	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	err := s.srv.Serve(s.ln)
+	return &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+}
+
+func serve(srv *http.Server, ln net.Listener) error {
+	err := srv.Serve(ln)
 	if err == http.ErrServerClosed {
 		return nil
 	}
@@ -211,11 +243,16 @@ func (s *Server) Serve() error {
 
 // Close 关闭服务。
 func (s *Server) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.srv != nil {
 		_ = s.srv.Close()
-	} else if s.ln != nil {
+	}
+	if s.ln != nil {
 		_ = s.ln.Close()
 	}
+	s.srv = nil
+	s.ln = nil
 }
 
 func randomToken() string {
@@ -470,11 +507,14 @@ func (s *Server) handleSkillList(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	metas, _ := skill.InstalledList()
-	builtin := skill.BuiltinNames()
+	metas, err := s.skills.Installed()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
 	out := make([]skillItem, 0, len(metas))
 	for _, m := range metas {
-		out = append(out, skillItem{Name: m.Name, Description: m.Description, Builtin: builtin[m.Name]})
+		out = append(out, skillItem{Name: m.Name, Description: m.Description, Builtin: s.skills.Builtin(m.Name)})
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
@@ -498,7 +538,7 @@ func (s *Server) handleSkillInstall(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"ok": true}
 	if src == "" {
 		resp = map[string]any{"ok": false, "error": "src 为空"}
-	} else if name, err := skill.Install(src); err != nil {
+	} else if name, err := s.skills.Install(src); err != nil {
 		resp = map[string]any{"ok": false, "error": err.Error()}
 	} else {
 		resp = map[string]any{"ok": true, "name": name}
@@ -534,7 +574,7 @@ func (s *Server) handleSkillSearch(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	w.Header().Set("Content-Type", "application/json")
-	infos, err := skill.SearchSkills(ctx, strings.TrimSpace(body.Query), "")
+	infos, err := s.skills.Search(ctx, body.Query)
 	if err != nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "results": []skillSearchItem{}})
 		return
@@ -564,13 +604,11 @@ func (s *Server) handleSkillInstallSource(w http.ResponseWriter, r *http.Request
 		return
 	}
 	sourceID := strings.TrimSpace(body.SourceID)
-	if sourceID == "" {
-		sourceID = skill.SourceIDClawhub
-	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	w.Header().Set("Content-Type", "application/json")
-	if name, err := skill.InstallFromSource(ctx, sourceID, strings.TrimSpace(body.RemoteRef)); err != nil {
+	if name, err := s.skills.InstallSource(ctx, sourceID, strings.TrimSpace(body.RemoteRef)); err != nil {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 	} else {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "name": name})
@@ -581,8 +619,10 @@ func (s *Server) handleSkillInstallSource(w http.ResponseWriter, r *http.Request
 // 内置 skill 不允许删除(后端兜底,即使前端被绕过)。
 func (s *Server) handleSkillDelete(w http.ResponseWriter, r *http.Request) {
 	s.postField(w, r, "name", func(name string) {
-		if name != "" && !skill.BuiltinNames()[name] {
-			_ = skill.Delete(name)
+		if name != "" {
+			if err := s.skills.Delete(name); err != nil {
+				s.hub.Broadcast(Event{Kind: "notice", Text: err.Error()})
+			}
 		}
 	})
 }

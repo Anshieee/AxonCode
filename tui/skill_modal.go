@@ -6,32 +6,16 @@ import (
 	"strings"
 	"time"
 
-	"axoncode/skill"
+	"axoncode/app"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 )
 
-// === /skill-add 重构为 search-and-install ===
-//
-// 单 modal 多阶段:
-//   - 阶段 1 query:textinput 单行,Enter 提交
-//       · 若输入是 GitHub URL / 本地路径 → 直接 skill.Install 走老路
-//       · 否则 → 跨所有 enabled 源 SearchSkills,8s timeout
-//   - 阶段 2 searching:loading 提示(spinner 复用主 m.spinner 帧)
-//   - 阶段 3 results:列表,↑↓ 选,Enter 安装当前项(异步 tea.Cmd → skill.InstallFromSource)
-//   - 阶段 4 installing:loading 提示;完成后关 modal,chat 出"✓ 装好"/"✗ 失败"
-//
-// Esc 永远关 modal(不分阶段)。
-//
-// === /skill-source-list ===  直接 chat 输出(像 /mcp-list),不开 modal
-// === /skill-source-add  ===  单行输入 "[name] URL",Enter 保存
-// === /skill-source-delete === 弹列表选删(内置 Clawhub 不入列)
-
 // 异步消息:在 goroutine 跑完搜索 / 安装后送回 Update。
 type skillSearchDoneMsg struct {
 	query   string
-	results []skill.RemoteSkillInfo
+	results []app.RemoteSkill
 	err     error
 }
 
@@ -56,14 +40,7 @@ func (m *model) openSkillAddModal() {
 
 // isDirectInstallSrc 判断输入是不是直装格式(URL / 本地路径)—— 是就跳过搜索,
 // 复用老 Install 逻辑(git clone / 拷贝);否则跨源搜。
-func isDirectInstallSrc(s string) bool {
-	return strings.HasPrefix(s, "https://") ||
-		strings.HasPrefix(s, "http://") ||
-		strings.HasPrefix(s, "/") ||
-		strings.HasPrefix(s, "./") ||
-		strings.HasPrefix(s, "../") ||
-		strings.HasPrefix(s, "~")
-}
+var isDirectInstallSrc = app.DirectSkillSource
 
 // submitSkillAdd 阶段 1 Enter:派发到搜索或直装。
 // 返回 tea.Cmd 在 goroutine 跑(避免 TUI 阻塞);完成后 skillSearchDoneMsg / skillInstallDoneMsg 回 Update。
@@ -77,7 +54,7 @@ func (m *model) submitSkillAdd() tea.Cmd {
 	if isDirectInstallSrc(q) {
 		m.skillAddInstalling = true
 		return func() tea.Msg {
-			name, err := skill.Install(q)
+			name, err := m.runtime.Skills.Install(q)
 			return skillInstallDoneMsg{skillName: name, err: err}
 		}
 	}
@@ -85,7 +62,7 @@ func (m *model) submitSkillAdd() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		results, err := skill.SearchSkills(ctx, q, "")
+		results, err := m.runtime.Skills.Search(ctx, q)
 		return skillSearchDoneMsg{query: q, results: results, err: err}
 	}
 }
@@ -102,7 +79,7 @@ func (m *model) installSelectedSkillResult() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		name, err := skill.InstallFromSource(ctx, sourceID, remoteRef)
+		name, err := m.runtime.Skills.InstallSource(ctx, sourceID, remoteRef)
 		return skillInstallDoneMsg{skillName: name, err: err}
 	}
 }
@@ -110,7 +87,7 @@ func (m *model) installSelectedSkillResult() tea.Cmd {
 // === /skill-delete(未变,仍按已装列表选删)===
 
 func (m *model) openSkillDeleteModal() {
-	list, err := skill.InstalledList()
+	list, err := m.runtime.Skills.Installed()
 	if err != nil {
 		m.appendChat("System", "读取已装 skill 失败:"+err.Error())
 		return
@@ -135,7 +112,7 @@ func (m *model) submitSkillDelete() {
 		return
 	}
 	name := m.skillDelNames[m.skillDelIdx]
-	if err := skill.Delete(name); err != nil {
+	if err := m.runtime.Skills.Delete(name); err != nil {
 		m.appendChat("System", "删除失败:"+err.Error())
 	} else {
 		m.appendChat("System", fmt.Sprintf("已删除 skill「%s」。", name))

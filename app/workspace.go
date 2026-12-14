@@ -16,13 +16,14 @@ import (
 )
 
 type Workspace struct {
+	Relisten     func(string, int) (string, error)
 	StartupNotes []string
 	*Service
 	Root      string
 	Models    agent.ModelConfig
 	Session   *session.Manager
 	MCP       *mcp.Manager
-	Skills    *skill.Loader
+	Skills    *Skills
 	Catalog   string
 	Workflows *workflow.Loader
 	Orphaned  []session.OrphanRemoval
@@ -90,7 +91,7 @@ func Open(models agent.ModelConfig) (*Workspace, error) {
 		}
 	}
 	svc := New(runner.Request{Models: models, Workspace: wd, SkillCatalog: skillCatalog, Session: sess, ForceRole: pin}, true, pending)
-	return &Workspace{Service: svc, Root: wd, Session: sess, Models: models, Skills: loader, Catalog: skillCatalog, Workflows: workflowLoader, MCP: mcpMgr, Orphaned: orphaned}, nil
+	return &Workspace{Service: svc, Root: wd, Session: sess, Models: models, Skills: &Skills{loader: loader, owner: svc}, Catalog: skillCatalog, Workflows: workflowLoader, MCP: mcpMgr, Orphaned: orphaned}, nil
 }
 
 func (w *Workspace) Close() {

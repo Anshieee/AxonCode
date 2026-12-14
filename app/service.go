@@ -15,10 +15,13 @@ import (
 )
 
 type Input struct {
-	Text     string
-	Images   []string
-	Workflow *workflow.Script
-	Args     any
+	Required     string
+	Retry        bool
+	continuation *Task
+	Text         string
+	Images       []string
+	Workflow     *workflow.Script
+	Args         any
 	// Draft is an opaque terminal edit buffer, never sent to the model.
 	Draft string
 }
@@ -47,6 +50,7 @@ type State struct {
 }
 
 type Update struct {
+	Retrying   bool
 	Flash, Pro string
 	Kind       string
 	Text       string
@@ -58,6 +62,11 @@ type Update struct {
 }
 
 type Service struct {
+	children              map[uint64]context.CancelFunc
+	nextChild             uint64
+	current               Input
+	turnCtx               context.Context
+	usedTool              bool
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	waiting               *Update
@@ -95,6 +104,7 @@ func (s *Service) Snapshot() State { s.mu.Lock(); defer s.mu.Unlock(); return s.
 func (s *Service) snapshot() State {
 	st := s.state
 	st.History = cloneHistory(st.History)
+	st.Children = slices.Clone(st.Children)
 	st.Plan = slices.Clone(st.Plan)
 	st.Phases = slices.Clone(st.Phases)
 	for i := range st.Plan {
@@ -178,6 +188,8 @@ func (s *Service) start(ctx context.Context, in Input) error {
 			s.sessions()
 		}
 	}
+	parent := ctx
+	ctx = agent.WithChildSupervisor(ctx, s)
 	var t *runner.Turn
 	var err error
 	if in.Workflow != nil {
@@ -190,7 +202,15 @@ func (s *Service) start(ctx context.Context, in Input) error {
 	}
 	st.Turn = t
 	st.History = cloneHistory(req.History)
-	st.Task = Task{Goal: in.Text, Status: "running"}
+	s.current = in
+	s.turnCtx = parent
+	s.usedTool = false
+	st.Task = Task{Mode: req.Mode, Goal: in.Text, Required: in.Required, Status: "running", Attempt: 1, Workflow: in.Workflow != nil}
+	if prev := in.continuation; prev != nil {
+		st.Goal = prev.Goal
+		st.Required = prev.Required
+		st.Attempt = prev.Attempt + 1
+	}
 	s.saveTask()
 	s.emit(Update{Kind: "started", Input: in, State: s.snapshot()})
 	s.workers.Add(1)
@@ -214,6 +234,8 @@ func (s *Service) accept(t *runner.Turn, ev runner.Event) {
 	u.State.Turn = t
 	done, failed, canceled := false, false, false
 	switch m := ev.Message.(type) {
+	case agent.ToolCallStartMsg:
+		s.usedTool = true
 	case agent.VisionUnsupportedMsg:
 		if s.stopProbe != nil {
 			s.stopProbe()
@@ -263,16 +285,7 @@ func (s *Service) accept(t *runner.Turn, ev runner.Event) {
 		}
 	}
 	if done || failed {
-		s.waiting = nil
-		st.Turn = nil
-		st.Status = "done"
-		if failed {
-			st.Status = "failed"
-		}
-		if canceled {
-			st.Status = "interrupted"
-		}
-		s.saveTask()
+		s.finishTask(&u, done, canceled)
 	}
 	s.emit(u)
 	if done || failed {
@@ -283,7 +296,7 @@ func (s *Service) accept(t *runner.Turn, ev runner.Event) {
 		s.publishQueue()
 		return
 	}
-	if done && !s.closed && s.autoCompact() {
+	if done && st.Status == "done" && !s.closed && s.autoCompact() {
 		return
 	}
 	if done || failed {
@@ -297,11 +310,17 @@ func (s *Service) next() {
 		s.queue[0] = queuedInput{}
 		s.queue = s.queue[1:]
 		s.publishQueue()
-		if in.ctx.Err() != nil {
-			continue
+		err := in.ctx.Err()
+		if err == nil {
+			err = s.start(in.ctx, in.input)
 		}
-		if err := s.start(in.ctx, in.input); err != nil {
-			s.notice(err.Error())
+		if err != nil {
+			if in.input.continuation != nil {
+				s.emit(Update{Kind: "event", Event: runner.Event{Message: agent.StreamErrMsg{Err: err}}})
+			}
+			if in.ctx.Err() == nil {
+				s.notice(err.Error())
+			}
 			continue
 		}
 		break

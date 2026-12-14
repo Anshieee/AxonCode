@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"axoncode/config"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +8,10 @@ import (
 	"strconv"
 	"strings"
 
+	"axoncode/app"
+	"axoncode/config"
 	"charm.land/bubbles/v2/textinput"
+
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -153,20 +155,10 @@ func providerDisplay(p string) string {
 // 后半段就是「二次配置」的入口:选中已存的名字 → 第二步表单预填它当前的值,改完 Enter 覆盖同名槽。
 // setupSavedStart 记下分界线,给渲染插分隔标题、给 Enter 判断该不该预填。
 func (m *model) refreshSetupProviders() {
-	list := append([]string(nil), config.ProviderOptions...)
-	m.setupSavedStart = len(list)
-	if names, err := config.ProviderNames(); err == nil {
-		for _, n := range names {
-			// 预设名走上面那段(选中只填 api_key),这里只收自定义存档。
-			if !config.IsPresetProvider(n) {
-				list = append(list, n)
-			}
-		}
-	}
-	m.setupProviders = list
+	m.setupProviders, m.setupSavedStart = app.ProviderChoices()
 	// 列表变短(删了一项)时把光标贴到末尾,而不是弹回顶部。
-	if m.setupProviderIdx >= len(list) {
-		m.setupProviderIdx = len(list) - 1
+	if m.setupProviderIdx >= len(m.setupProviders) {
+		m.setupProviderIdx = len(m.setupProviders) - 1
 	}
 	if m.setupProviderIdx < 0 {
 		m.setupProviderIdx = 0
@@ -191,7 +183,7 @@ func (m *model) setupDeleteSelected() {
 		return
 	}
 	m.setupDeleteConfirm = ""
-	if err := config.DeleteProvider(name); err != nil {
+	if err := app.DeleteArchivedProvider(name); err != nil {
 		m.setupErr = fmt.Sprintf(T("setup.error.delete"), err)
 		return
 	}
@@ -245,7 +237,7 @@ func (m model) setupProviderRows() []string {
 // name 字段一并填上原名:直接 Enter 就是覆盖同名槽,改掉它则是改名(见 submitSetup)。
 // max_tokens / context_window 为 0(未设,走模型默认)时留空,免得把一个凭空的数字固化进配置。
 func (m *model) prefillCustomFields(name string) {
-	cfg, ok, err := config.LoadProvider(name)
+	cfg, ok, err := app.ArchivedProvider(name)
 	if err != nil || !ok {
 		return
 	}
@@ -1073,7 +1065,7 @@ func (m *model) openSetupModal() {
 // handleProviderCommand 分发 /provider(弹选择器)与 /provider <名字>(直切)。
 // 供应商名来自 provider.yaml(已 /config 过的才在);没有任何存档则提示先 /config。
 func (m *model) handleProviderCommand(input string) tea.Cmd {
-	names, err := config.ProviderNames()
+	names, selected, err := app.ProvidersFor(m.models)
 	if err != nil {
 		m.appendChat("System", fmt.Sprintf(T("provider.error.load"), err))
 		return nil
@@ -1088,14 +1080,7 @@ func (m *model) handleProviderCommand(input string) tea.Cmd {
 	}
 	// 裸 /provider → 弹选择器,光标默认停在与当前 model.yaml 匹配的供应商上(匹配不到停 0)。
 	m.providerNames = names
-	m.providerModalIdx = 0
-	for i, n := range names {
-		if cfg, ok, _ := config.LoadProvider(n); ok &&
-			cfg.Flash.Model == m.models.Flash.Model && cfg.Pro.Model == m.models.Pro.Model {
-			m.providerModalIdx = i
-			break
-		}
-	}
+	m.providerModalIdx = selected
 	m.showProviderModal = true
 	return nil
 }
@@ -1103,7 +1088,7 @@ func (m *model) handleProviderCommand(input string) tea.Cmd {
 // applyProvider 把 provider.yaml 中指定供应商的 flash/pro 写回 model.yaml 并热切换:
 // 重载、刷新 m.models、重探视觉。返回视觉探测命令。逻辑与 submitSetup 的模型更新段一致。
 func (m *model) applyProvider(name string) tea.Cmd {
-	cfg, ok, err := config.LoadProvider(name)
+	cfg, ok, err := app.ArchivedProvider(name)
 	if err != nil {
 		m.appendChat("System", fmt.Sprintf(T("provider.error.load"), err))
 		return nil

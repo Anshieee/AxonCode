@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -14,6 +15,26 @@ func (w *Workspace) Submit(ctx context.Context, text string) error {
 	in := Input{Text: text}
 	if len(fields) > 0 && strings.HasPrefix(fields[0], "/") {
 		switch fields[0] {
+		case "/goal":
+			var err error
+			in, err = ParseGoal(text)
+			if err != nil {
+				return err
+			}
+		case "/resume":
+			return w.Resume(ctx)
+		case "/agents":
+			w.reportTask()
+			return nil
+		case "/cancel-agent":
+			if len(fields) != 2 {
+				return fmt.Errorf("用法 /cancel-agent ID")
+			}
+			id, err := strconv.ParseUint(fields[1], 10, 64)
+			if err != nil {
+				return err
+			}
+			return w.CancelChild(id)
 		case "/new":
 			return w.NewSession()
 		case "/compact":

@@ -36,10 +36,9 @@ export default async function main() {
 	store := newMemStore()
 
 	// 第一次:模拟跑到一半中断——只让前 2 个 agent "成功"(被缓存),其余报错。
-	var calls1 int
+
 	ex1 := ExecutorFunc(func(ctx context.Context, c AgentCall) (string, error) {
-		calls1++
-		if calls1 <= 2 {
+		if c.Prompt == "a" || c.Prompt == "b" {
 			return "R:" + c.Prompt, nil
 		}
 		return "", context.Canceled // 模拟中断
@@ -70,7 +69,7 @@ export default async function main() {
 		t.Fatalf("resume 应只真跑 2 个(c + synth),实际 %d: %v", len(ran2), ran2)
 	}
 	// 结果里 a/b 用的是第一次的缓存值 R:a / R:b。
-	if got == "" || got[:3] != "R2:" {
+	if got != "R2:synth:R:a,R:b,R2:c" {
 		t.Fatalf("最终结果应来自第二次的 synth: %q", got)
 	}
 }

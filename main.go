@@ -164,6 +164,7 @@ func runInteractive(models agent.ModelConfig, needsSetup bool) error {
 		}
 		if srv != nil {
 			defer srv.Close()
+			w.Relisten = srv.Relisten
 		}
 	}
 	if standalone {
@@ -177,5 +178,5 @@ func runInteractive(models agent.ModelConfig, needsSetup bool) error {
 			return nil
 		}
 	}
-	return terminal(w, needsSetup, srv, url)
+	return terminal(w, needsSetup, url)
 }

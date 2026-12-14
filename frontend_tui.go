@@ -8,6 +8,6 @@ import (
 )
 
 func upgrade() error { return tui.RunUpgrade() }
-func terminal(w *app.Workspace, setup bool, srv dashboard, url string) error {
-	return tui.Run(w, setup, version, srv, url)
+func terminal(w *app.Workspace, setup bool, url string) error {
+	return tui.Run(w, setup, version, url)
 }

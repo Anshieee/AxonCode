@@ -64,7 +64,7 @@ func (s *Service) load() {
 		pin = "auto"
 	}
 	s.state = State{History: h, Summary: summary, Pin: pin, Mode: s.state.Mode, Working: agent.NormalizeWorkingMode(mgr.LoadWorkingMode())}
-	s.loadTask()
+	s.state.Task = s.readTask()
 	if u := mgr.LoadUsage(); u != nil {
 		s.state.Usage = &agent.UsageInfo{PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens, PromptCacheHitTokens: u.PromptCacheHitTokens, PromptCacheMissTokens: u.PromptCacheMissTokens}
 	}

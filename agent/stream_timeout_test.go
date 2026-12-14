@@ -66,24 +66,22 @@ func callStream(ctx context.Context, baseURL string, ch chan Event) error {
 func TestStreamIdleTimeoutFires(t *testing.T) {
 	withIdleTimeout(t, 200*time.Millisecond)
 
-	var hits int32
+	var requests atomic.Int32
 	url := sseServer(t, func(w http.ResponseWriter, flush func(), done <-chan struct{}) {
-		atomic.AddInt32(&hits, 1)
+		requests.Add(1)
 		<-done // 头已发,之后一个字节都不给
 	})
 
 	ch := make(chan Event, 64)
-	var notices int32
-	go func() {
-		for msg := range ch {
-			if _, ok := msg.(RetryNoticeMsg); ok {
-				atomic.AddInt32(&notices, 1)
-			}
-		}
-	}()
-
 	err := callStream(context.Background(), url, ch)
-
+	close(ch)
+	var notices int32
+	for msg := range ch {
+		if _, ok := msg.(RetryNoticeMsg); ok {
+			notices++
+		}
+	}
+	hits := requests.Load()
 	t.Logf("err=%v  端点被请求 %d 次,发出 %d 条重试提示", err, hits, notices)
 	if err == nil {
 		t.Fatal("❌ 端点不吐数据却没报错 —— 说明仍会无限等待")
@@ -109,9 +107,9 @@ func TestStreamIdleTimeoutFires(t *testing.T) {
 func TestStreamIdleRetryRecovers(t *testing.T) {
 	withIdleTimeout(t, 200*time.Millisecond)
 
-	var hits int32
+	var requests atomic.Int32
 	url := sseServer(t, func(w http.ResponseWriter, flush func(), done <-chan struct{}) {
-		if atomic.AddInt32(&hits, 1) == 1 {
+		if requests.Add(1) == 1 {
 			<-done // 第一次挂住
 			return
 		}
@@ -123,12 +121,14 @@ func TestStreamIdleRetryRecovers(t *testing.T) {
 
 	ch := make(chan Event, 64)
 	drain(ch)
+	defer close(ch)
 
 	content, _, _, _, _, err := streamOnce(
 		context.Background(), "k", url, "m",
 		[]ChatMessage{{Role: "user", Content: "hi"}},
 		100, nil, "", "", ch,
 	)
+	hits := requests.Load()
 	t.Logf("content=%q err=%v 端点被请求 %d 次", content, err, hits)
 	if err != nil {
 		t.Errorf("❌ 第二次尝试已正常返回,不该报错: %v", err)
@@ -146,9 +146,9 @@ func TestStreamIdleRetryRecovers(t *testing.T) {
 func TestStreamIdleNoRetryAfterOutput(t *testing.T) {
 	withIdleTimeout(t, 200*time.Millisecond)
 
-	var hits int32
+	var requests atomic.Int32
 	url := sseServer(t, func(w http.ResponseWriter, flush func(), done <-chan struct{}) {
-		atomic.AddInt32(&hits, 1)
+		requests.Add(1)
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"半句话\"}}]}\n\n")
 		flush()
 		<-done // 吐了一半就卡死
@@ -156,12 +156,14 @@ func TestStreamIdleNoRetryAfterOutput(t *testing.T) {
 
 	ch := make(chan Event, 64)
 	drain(ch)
+	defer close(ch)
 
 	content, _, _, _, _, err := streamOnce(
 		context.Background(), "k", url, "m",
 		[]ChatMessage{{Role: "user", Content: "hi"}},
 		100, nil, "", "", ch,
 	)
+	hits := requests.Load()
 	t.Logf("content=%q err=%v 端点被请求 %d 次", content, err, hits)
 	if !errors.Is(err, errStreamIdle) {
 		t.Errorf("❌ 应报 errStreamIdle,实际 %v", err)
@@ -195,6 +197,7 @@ func TestStreamKeepAliveCommentsResetIdle(t *testing.T) {
 
 	ch := make(chan Event, 64)
 	drain(ch)
+	defer close(ch)
 
 	err := callStream(context.Background(), url, ch)
 	t.Logf("err=%v", err)
@@ -224,6 +227,7 @@ func TestStreamSlowButAliveNotKilled(t *testing.T) {
 
 	ch := make(chan Event, 64)
 	drain(ch)
+	defer close(ch)
 
 	content, _, _, _, _, err := streamOnce(
 		context.Background(), "k", url, "m",
@@ -248,6 +252,7 @@ func TestStreamUserCancelNotReportedAsIdle(t *testing.T) {
 
 	ch := make(chan Event, 64)
 	drain(ch)
+	defer close(ch)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
