@@ -152,7 +152,7 @@ The code graph queries definitions, references, callers, callees, implementation
 
 **Optional LSP support.** Put `gopls`, `typescript-language-server` (with TypeScript), `pyright-langserver`, `rust-analyzer`, `clangd`, `jdtls` (Java), `csharp-ls` (C#), `intelephense` (PHP), `vscode-html-language-server` or `vscode-css-language-server` (CSS, SCSS, Less) on your PATH. Use trusted projects only, since servers may invoke build tools. Docker mode disables host LSP.
 
-Alternatively, set `JDTLS_HOME` to the absolute directory containing `bin/jdtls`. For Java and C#, start with an explicit diagnostics request to allow time for indexing. HTML and stylesheet queries require a file path and, for navigation, a source position. HTML checks focus on embedded styles and scripts.
+No editor or language server is required for the built-in graph. Run `axoncode lsp doctor` to check executable discovery without an API key or launching servers. To override PATH, set the variable printed for a server (e.g. `AXONCODE_LSP_CSHARP_LS`) to its absolute executable path. Java checks `AXONCODE_LSP_JDTLS`, then `JDTLS_HOME/bin/jdtls`, then PATH. Configure a compatible JDK via `JAVA_HOME`. For Java and C#, start with an explicit diagnostics request to allow time for indexing. HTML and stylesheet queries require a file path and, for navigation, a source position. HTML checks focus on embedded styles and scripts.
 
 In `CodeGraph`, name-only queries use the graph. For precise `def` or `refs`, supply `path` and `name` to resolve a unique definition, or specify `path`, `line` and either `name` or `column` at a use site. Lines and UTF-16 columns start at 1. Named queries indicate when they fall back to graph results. Use `diagnostics` with `path` to check one file.
 

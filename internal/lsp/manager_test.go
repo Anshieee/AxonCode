@@ -18,7 +18,7 @@ func direct(root, exe string, args ...string) *exec.Cmd {
 }
 
 func TestGopls(t *testing.T) {
-	if _, err := exec.LookPath("gopls"); err != nil {
+	if _, err := Resolve("gopls"); err != nil {
 		t.Skip("gopls not installed")
 	}
 	root := filepath.Join(t.TempDir(), "示例 #1")

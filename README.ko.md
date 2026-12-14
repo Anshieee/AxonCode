@@ -150,6 +150,8 @@ Workflow는 JavaScript로 작성하며 `.axoncode/workflows/`에 저장할 수 �
 
 코드 그래프는 정의, 참조, 호출자, 피호출자, 구현 및 영향 범위를 검색합니다. Go 외에 TypeScript, JavaScript, Python, Java, Rust, C, C++, C# 등도 지원합니다. 인덱스는 백그라운드에서 생성되며 파일 변경 후 필요할 때 갱신됩니다.
 
+내장 코드 그래프는 편집기나 언어 서버 없이 사용할 수 있습니다. `axoncode lsp doctor`로 실행 파일의 검색 결과를 확인하고 필요하면 표시된 환경 변수에 절대 경로를 설정하세요.
+
 선택적으로 LSP를 사용하려면 `gopls`, `typescript-language-server`(TypeScript 필요), `pyright-langserver`, `rust-analyzer`, `clangd`, `jdtls`(Java), `csharp-ls`(C#), `intelephense`(PHP), `vscode-html-language-server`, `vscode-css-language-server`(CSS / SCSS / Less) 중 필요한 서버를 PATH에 추가하세요. 서버가 빌드 도구를 실행할 수 있으므로 신뢰하는 프로젝트에서만 사용하세요. Docker 모드에서는 비활성화됩니다.
 
 `CodeGraph`의 `def` / `refs`에 `path`, `line`과 함께 `name` 또는 `column`을 지정하세요. 행과 UTF-16 열은 1부터 시작합니다. `diagnostics`와 `path`로 파일을 검사할 수 있습니다. 기본적으로 첫 LSP 조회 이후 편집 시 진단합니다. 첫 편집부터 검사하려면 `AXONCODE_LSP=on`, LSP를 끄려면 `AXONCODE_LSP=off`를 설정하세요.

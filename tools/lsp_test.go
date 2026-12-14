@@ -2,12 +2,12 @@ package tools
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"axoncode/codegraph"
+	"axoncode/internal/lsp"
 )
 
 // The graph builder re-execs the current binary. Mirror main's hidden command
@@ -50,7 +50,7 @@ func TestLSPDiagnosticsServers(t *testing.T) {
 		{"pyright-langserver", "demo.py", "value: int = 'bad'\n", "value: int = 1\n"},
 	} {
 		t.Run(tc.exe, func(t *testing.T) {
-			if _, err := exec.LookPath(tc.exe); err != nil && !(tc.exe == "jdtls" && os.Getenv("JDTLS_HOME") != "") {
+			if _, err := lsp.Resolve(tc.exe); err != nil {
 				t.Skip(err)
 			}
 			t.Setenv("AXONCODE_LSP", "")
@@ -113,6 +113,7 @@ func TestGraphFallback(t *testing.T) {
 func TestMissingLSP(t *testing.T) {
 	graphFixture(t)
 	t.Setenv("AXONCODE_LSP", "")
+	t.Setenv("AXONCODE_LSP_GOPLS", "")
 	t.Setenv("PATH", t.TempDir())
 	for _, path := range []string{"../use.go", "missing.go"} {
 		if r := CodeGraph(map[string]any{"op": "def", "name": "Run", "path": path, "line": 2}); r.Success {
@@ -126,7 +127,7 @@ func TestMissingLSP(t *testing.T) {
 }
 
 func TestGraphToLSP(t *testing.T) {
-	if _, err := exec.LookPath("gopls"); err != nil {
+	if _, err := lsp.Resolve("gopls"); err != nil {
 		t.Skip("gopls not installed")
 	}
 	t.Setenv("AXONCODE_LSP", "")

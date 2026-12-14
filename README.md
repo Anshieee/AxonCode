@@ -170,7 +170,9 @@ Workflow 使用 JavaScript 编排，可放在 `.axoncode/workflows/`。通过 `/
 
 代码图谱提供符号定义、引用、调用方、被调用方、接口实现及影响范围等查询。除 Go 外，还支持 TypeScript、JavaScript、Python、Java、Rust、C、C++、C# 等语言。索引在后台构建，文件变更后按需更新。
 
-**可选的 LSP 语义查询**。在可信项目中，将相应的语言服务器加入 `PATH`。AxonCode 按需启动本机进程，不会自动安装。语言服务器可能运行项目的构建工具。Docker 模式禁用宿主机 LSP。
+**可选的 LSP 语义查询**。AxonCode 的发行包不捆绑语言服务器，也不依赖任何编辑器。没有安装语言服务器时，内置代码图谱仍可独立运行。只需为自己使用的语言安装对应服务器。语言服务器可能运行项目的构建工具，请仅在可信项目中启用。Docker 模式禁用宿主机 LSP。
+
+运行 `axoncode lsp doctor` 查看每种语言对应的命令、发现路径和配置变量。检查无需 API Key，不启动服务，不验证运行时和项目依赖。默认查找 `PATH`。也可设置 `AXONCODE_LSP_<命令名>` 指定可执行文件的绝对路径（命令名转大写，连字符改为下划线）。例如 `AXONCODE_LSP_CSHARP_LS` 和 `AXONCODE_LSP_JDTLS`。显式路径无效时会报错。
 
 | 语言 | 服务器命令 |
 | --- | --- |
@@ -185,7 +187,7 @@ Workflow 使用 JavaScript 编排，可放在 `.axoncode/workflows/`。通过 `/
 | HTML / HTM | `vscode-html-language-server` |
 | CSS / SCSS / Less | `vscode-css-language-server` |
 
-Java 也可将 `JDTLS_HOME` 设为包含 `bin/jdtls` 的绝对目录（例如 VS Code 的 `redhat.java-*/server`）。每个 Java 服务使用独立的临时索引。Java 和 C# 冷启动较慢，建议先显式查询 `diagnostics`。HTML 和样式文件使用 `vscode-langservers-extracted` 提供的服务器，直接按文件诊断或按行列查询，不依赖图谱索引。HTML 诊断主要针对内嵌样式和脚本。定义、引用等能力取决于各服务器。
+Java 的查找顺序为 `AXONCODE_LSP_JDTLS`、`JDTLS_HOME` 下的 `bin/jdtls`、`PATH`。请按 JDT LS 发行版要求配置 JDK（`JAVA_HOME`）。每个 Java 服务使用独立的临时索引。Java 和 C# 冷启动较慢，建议先显式查询 `diagnostics`。HTML 和样式文件使用 `vscode-langservers-extracted` 提供的服务器，直接按文件诊断或按行列查询，不依赖图谱索引。HTML 诊断主要针对内嵌样式和脚本。定义、引用等能力取决于各服务器。
 
 Agent 通过同一个 `CodeGraph` 工具查询。只给名称时沿用图谱；给出文件时可先由图谱定位唯一定义，再由 LSP 区分同名符号。也可以直接指定使用位置。
 

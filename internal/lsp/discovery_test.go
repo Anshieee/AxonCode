@@ -1,0 +1,109 @@
+package lsp
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sourcegraph/jsonrpc2"
+)
+
+func cleanDiscovery(t *testing.T) {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("JDTLS_HOME", "")
+	for _, lang := range languages {
+		t.Setenv(executableKey(lang.server), "")
+	}
+}
+
+func TestDoctorWithoutServers(t *testing.T) {
+	cleanDiscovery(t)
+	var out strings.Builder
+	Doctor(&out)
+	if strings.Count(out.String(), "not found on PATH") != strings.Count(out.String(), "\n")-1 {
+		t.Fatal(out.String())
+	}
+	for _, lang := range languages {
+		if !strings.Contains(out.String(), lang.server+" ") || !strings.Contains(out.String(), executableKey(lang.server)) {
+			t.Fatal(out.String())
+		}
+	}
+	t.Setenv("AXONCODE_LSP_CSHARP_LS", "./project/tool")
+	if _, err := Resolve("csharp-ls"); err == nil {
+		t.Fatal("accepted relative override")
+	}
+}
+
+// This test doubles as a tiny stdio server so the launch/handshake/cleanup
+// path is covered on CI without an IDE, JDK or language server installation.
+func TestPortableServer(t *testing.T) {
+	if os.Getenv("AXONCODE_TEST_STDIO") == "1" {
+		codec := jsonrpc2.VSCodeObjectCodec{}
+		in := bufio.NewReader(os.Stdin)
+		for {
+			var req struct {
+				ID     json.RawMessage
+				Method string
+			}
+			if err := codec.ReadObject(in, &req); err != nil {
+				os.Exit(1)
+			}
+			var result any
+			switch req.Method {
+			case "initialize":
+				result = object{"capabilities": object{"diagnosticProvider": object{}}}
+			case "textDocument/diagnostic":
+				result = object{"kind": "full", "items": []object{{"message": "fixture diagnostic", "severity": 1}}}
+			case "shutdown":
+			case "exit":
+				os.Exit(0)
+			default:
+				continue
+			}
+			if err := codec.WriteObject(os.Stdout, object{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+				os.Exit(1)
+			}
+		}
+	}
+	cleanDiscovery(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AXONCODE_LSP_JDTLS", exe)
+	t.Setenv("JDTLS_HOME", t.TempDir())
+	var out strings.Builder
+	Doctor(&out)
+	if !strings.Contains(out.String(), "found "+exe) {
+		t.Fatal(out.String())
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "Example.java"), []byte("class Example {}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var data string
+	m := New(root, func(dir, path string, args ...string) *exec.Cmd {
+		if path != exe || dir != root || len(args) != 2 || args[0] != "-data" {
+			t.Fatalf("unexpected launch %s %s %v", dir, path, args)
+		}
+		data = args[1]
+		cmd := exec.Command(path, "-test.run=^TestPortableServer$")
+		cmd.Dir = dir
+		cmd.Env = append(cmd.Environ(), "AXONCODE_TEST_STDIO=1")
+		return cmd
+	})
+	defer m.Close()
+	hits, err := m.Query(t.Context(), Query{Op: "diagnostics", Path: "Example.java"})
+	if err != nil || len(hits) != 1 || hits[0].Message != "fixture diagnostic" {
+		t.Fatal(hits, err)
+	}
+	m.Close()
+	if _, err := os.Stat(data); data == "" || !os.IsNotExist(err) {
+		t.Fatalf("temporary data directory not removed: %s", data)
+	}
+}

@@ -152,16 +152,9 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 		c = nil
 	}
 	if c == nil {
-		command := lang.server
-		if home := os.Getenv("JDTLS_HOME"); lang.server == "jdtls" && filepath.IsAbs(home) {
-			command = filepath.Join(home, "bin", "jdtls")
-		}
-		exe, err := exec.LookPath(command)
+		exe, err := Resolve(lang.server)
 		if err != nil {
-			return nil, fmt.Errorf("找不到语言服务器 %s，请检查 PATH 或安装路径", command)
-		}
-		if !filepath.IsAbs(exe) {
-			return nil, errors.New("LSP 需要绝对路径的可执行文件")
+			return nil, fmt.Errorf("%s: %w (axoncode lsp doctor)", lang.server, err)
 		}
 		args := lang.args
 		var dataDir string
@@ -174,13 +167,6 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 			args = []string{"-data", dataDir}
 		}
 		cmd := m.command(m.root, exe, args...)
-		if lang.server == "jdtls" {
-			// A VS Code Java extension can bundle a newer runtime than the system JDK.
-			// Scope its JAVA_HOME to this child only.
-			if jre := bundledJavaHome(os.Getenv("JDTLS_HOME")); jre != "" {
-				cmd.Env = append(cmd.Environ(), "JAVA_HOME="+jre)
-			}
-		}
 		c, err = start(ctx, cmd, m.root, lang.server)
 		if err != nil {
 			if dataDir != "" {
@@ -212,26 +198,6 @@ func removeJDTData(dir string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-}
-
-func bundledJavaHome(home string) string {
-	home = filepath.Clean(home)
-	if !filepath.IsAbs(home) || filepath.Base(home) != "server" || !strings.HasPrefix(filepath.Base(filepath.Dir(home)), "redhat.java-") {
-		return ""
-	}
-	name := "java"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	dir := filepath.Join(filepath.Dir(home), "jre")
-	entries, _ := os.ReadDir(dir)
-	for _, entry := range entries {
-		jre := filepath.Join(dir, entry.Name())
-		if info, err := os.Stat(filepath.Join(jre, "bin", name)); err == nil && info.Mode().IsRegular() {
-			return jre
-		}
-	}
-	return ""
 }
 
 func readDocument(root, path string) (string, error) {
