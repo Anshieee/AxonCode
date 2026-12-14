@@ -10,11 +10,17 @@ $zip = Join-Path $env:USERPROFILE $asset
 Compress-Archive -LiteralPath (Join-Path $env:USERPROFILE axoncode.exe) -DestinationPath $zip
 $hash = (Get-FileHash $zip).Hash
 function Invoke-RestMethod {
+    if ($simulateLimit) { throw '403 rate limit exceeded' }
     if ($args[1] -cne 'https://api.github.com/repos/Lzcwbcgs/AxonCode/releases/latest') { throw "unexpected API $args" }
     return @{tag_name='v1.2.3'}
 }
 function Invoke-WebRequest {
-    param($Uri,$OutFile,[switch]$UseBasicParsing)
+    param($Uri,$OutFile,[switch]$UseBasicParsing,$Method,$TimeoutSec)
+    if ($Method -eq 'Head' -and $Uri -ceq 'https://github.com/Lzcwbcgs/AxonCode/releases/latest') {
+        $target = [uri]'https://github.com/Lzcwbcgs/AxonCode/releases/tag/v1.2.3'
+        if ($modern) { return @{BaseResponse=@{RequestMessage=@{RequestUri=$target}}} }
+        return @{BaseResponse=@{ResponseUri=$target}}
+    }
     $base = 'https://github.com/Lzcwbcgs/AxonCode/releases/download/v1.2.3'
     if ($Uri -ceq "$base/$asset") { Copy-Item $zip $OutFile }
     elseif ($Uri -ceq "$base/checksums.txt") { Set-Content $OutFile $manifest -Encoding ascii }
@@ -31,6 +37,7 @@ $dir = Join-Path $env:USERPROFILE 'Programs\axoncode'
 if ($global:testPath -ne "C:\existing;$dir" -or (Get-Command axoncode).Source -ne "$dir\axoncode.exe") { throw 'PATH failure' }
 # Deny rename until the installer's first retry, without relying on timing.
 $lock = [IO.File]::OpenRead("$dir\axoncode.exe")
+$simulateLimit = $true
 try {
     function Start-Sleep([int]$Milliseconds) {
         $lock.Dispose()
@@ -43,6 +50,7 @@ try {
     Remove-Item Function:\Start-Sleep
 }
 Remove-Item -LiteralPath "$dir\axoncode.exe.path-added"
+$modern = $true
 foreach ($manifest in @("$hash  $asset.extra", ("0"*64+"  $asset"), "$hash  $asset`n$hash  $asset")) {
     try { & $install; throw "accepted invalid checksum" }
     catch { if ($_ -notmatch 'incorrect SHA256') { throw } }

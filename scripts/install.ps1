@@ -181,12 +181,21 @@ else {
         try {
             $rel = Invoke-RestMethod -Uri $ReleaseApi `
                                       -Headers @{ 'Accept' = 'application/json' } `
-                                      -UseBasicParsing
+                                      -UseBasicParsing -TimeoutSec 15
             $Version = $rel.tag_name
         } catch {
-            Write-Err "无法解析最新版本: $($_.Exception.Message)"
-            Write-Info "请显式指定: -Version v0.1.0  或  `$env:AXONCODE_VERSION='v0.1.0'"
-            throw "Installation failed"
+            Write-WarnMsg "Release API: $($_.Exception.Message)"
+        }
+        if (-not $Version -and $Source -eq 'github') {
+            Write-Info "Checking GitHub release redirect..."
+            $page = Invoke-WebRequest -Uri "$ReleasePage/latest" -Method Head -UseBasicParsing -TimeoutSec 15
+            # Windows PowerShell 5.1 and PowerShell 7 expose different HTTP response types.
+            $uri = $page.BaseResponse.ResponseUri
+            if (-not $uri) { $uri = $page.BaseResponse.RequestMessage.RequestUri }
+            $prefixUrl = "$ReleasePage/tag/"
+            if ($uri -and $uri.AbsoluteUri.StartsWith($prefixUrl, [StringComparison]::OrdinalIgnoreCase)) {
+                $Version = $uri.AbsoluteUri.Substring($prefixUrl.Length)
+            }
         }
     }
     if (-not $Version) {

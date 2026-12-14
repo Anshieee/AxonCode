@@ -23,7 +23,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 case "$url" in
-    https://api.github.com/repos/Lzcwbcgs/AxonCode/releases/latest) echo '{"tag_name":"v1.2.3"}' > "$out" ;;
+    https://api.github.com/repos/Lzcwbcgs/AxonCode/releases/latest) [ -z "${LIMITED:-}" ] || exit 22; echo '{"tag_name":"v1.2.3"}' > "$out" ;;
+    https://github.com/Lzcwbcgs/AxonCode/releases/latest) echo 'https://github.com/Lzcwbcgs/AxonCode/releases/tag/v1.2.3' ;;
     "$base/$asset") cp "$HOME/$asset" "$out" ;;
     "$base/checksums.txt") cp "$HOME/checksums.txt" "$out" ;;
     *) exit 22 ;;
@@ -41,7 +42,7 @@ else
 fi
 echo "$hash  $asset" > "$HOME/checksums.txt"
 bash scripts/install.sh
-bash scripts/install.sh
+LIMITED=1 bash scripts/install.sh
 source "$HOME/.bashrc"
 [[ $(axoncode --version) == 'AxonCode 1.2.3' ]]
 [[ -f "$AXONCODE_PREFIX/bin/axoncode.managed" ]]

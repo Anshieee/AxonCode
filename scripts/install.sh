@@ -210,17 +210,18 @@ else
         info "Querying latest release from ${SOURCE}..."
         # 先写到临时文件再解析,避免 curl | grep 管道断写导致 (23) 错误
         VERSION_FILE=$(mktemp)
-        if ! curl -fsSL --connect-timeout 10 --max-time 15 \
+        if curl -fsSL --connect-timeout 10 --max-time 15 \
             -H "Accept: application/json" "$RELEASE_API" -o "$VERSION_FILE"; then
-            rm -f "$VERSION_FILE"
-            error "无法查询最新版本(来源:${SOURCE})。可能是网络问题或 API 限频。"
-            info "方案1: 稍后重试"
-            info "方案2: 用 --version v0.x.y 显式指定版本(跳过查询)"
-            info "方案3: 切换来源重试(SOURCE=gitee 或 SOURCE=github)"
-            exit 1
+            VERSION=$(sed -nE 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/p' "$VERSION_FILE" | sed -n '1p')
         fi
-        VERSION=$(grep -m1 '"tag_name"' "$VERSION_FILE" | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/')
         rm -f "$VERSION_FILE"
+        if [ -z "$VERSION" ] && [ "$SOURCE" = github ]; then
+            info "Checking GitHub release redirect..."
+            effective=$(curl -fsSIL --max-time 15 -o /dev/null -w '%{url_effective}' "$RELEASE_PAGE/latest") || effective=""
+            if [[ "$effective" == "$RELEASE_PAGE/tag/"* ]]; then
+                VERSION=${effective#"$RELEASE_PAGE/tag/"}
+            fi
+        fi
         if [ -z "$VERSION" ]; then
             error "无法解析最新版本。请用 --version v0.1.0 显式指定。"
             exit 1
