@@ -72,14 +72,17 @@ type Command func(root, executable string, args ...string) *exec.Cmd
 
 // One worker owns each server, including its document state and startup.
 // A caller can stop waiting even when initialization or a pipe write blocks.
+// Queue time counts toward the caller's budget. Keep document changes and
+// their queries together so another request cannot replace the snapshot.
 type Manager struct {
-	root    string
-	command Command
-	ctx     context.Context
-	cancel  context.CancelFunc
-	mu      sync.Mutex
-	workers map[string]chan request
-	wg      sync.WaitGroup
+	root           string
+	command        Command
+	startupTimeout func(string) time.Duration
+	ctx            context.Context
+	cancel         context.CancelFunc
+	mu             sync.Mutex
+	workers        map[string]chan request
+	wg             sync.WaitGroup
 }
 
 type request struct {
@@ -96,7 +99,10 @@ type response struct {
 
 func New(root string, command Command) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{root: root, command: command, ctx: ctx, cancel: cancel, workers: make(map[string]chan request)}
+	return &Manager{
+		root: root, command: command, startupTimeout: serverTimeout,
+		ctx: ctx, cancel: cancel, workers: make(map[string]chan request),
+	}
 }
 
 func (m *Manager) Close() {
@@ -260,7 +266,7 @@ func (m *Manager) run(s *serverState, r request) ([]Item, error) {
 }
 
 func (m *Manager) launch(lang language) (*client, error) {
-	ctx, cancel := context.WithTimeout(m.ctx, serverTimeout(lang.server))
+	ctx, cancel := context.WithTimeout(m.ctx, m.startupTimeout(lang.server))
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, err
