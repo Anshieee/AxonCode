@@ -52,11 +52,11 @@ func TestRepairArgsJSON_Table(t *testing.T) {
 // TestRepairArgsJSON_RawFallback 修不出来的垃圾必须走 _raw 包裹:结构合法、原文不丢。
 func TestRepairArgsJSON_RawFallback(t *testing.T) {
 	for _, in := range []string{
-		`{'a':1}`,          // 单引号(邋遢 JSON,超出最小修复器范围)
-		`{a:1}`,            // 键无引号 → 补全后仍非法
-		`{}{}`,             // 拼接对象
-		`{"a":1}}`,         // 多余闭合
-		`总之失败了`,            // 纯文本
+		`{'a':1}`,           // 单引号(邋遢 JSON,超出最小修复器范围)
+		`{a:1}`,             // 键无引号 → 补全后仍非法
+		`{}{}`,              // 拼接对象
+		`{"a":1}}`,          // 多余闭合
+		`总之失败了`,             // 纯文本
 		`{"a":"x","a":1e5x`, // 数字里混字母
 	} {
 		got := repairArgsJSON(in)

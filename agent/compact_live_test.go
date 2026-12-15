@@ -1,12 +1,14 @@
 //go:build stepfunlive
 
 // 提交前真实端到端验证(手动跑,消耗真实 API 额度):
-//   go test ./agent/ -tags stepfunlive -run TestLive -v
+//
+//	go test ./agent/ -tags stepfunlive -run TestLive -v
 //
 // 读 ~/.axoncode/model.yaml 的真实 stepfun provider,验证 B+C 改动涉及的真实路径:
-//   ① 真实压缩成功路径完好 —— 我改了压缩失败的分流,必须确认没顺手破坏正常压缩(RunCompression
-//      用 stepfun 真能生成摘要、不报错);
-//   ② reclaim 回收后,回收过的 history 发给 stepfun 能正常返回、不撞 400(issue #201 的病根)。
+//
+//	① 真实压缩成功路径完好 —— 我改了压缩失败的分流,必须确认没顺手破坏正常压缩(RunCompression
+//	   用 stepfun 真能生成摘要、不报错);
+//	② reclaim 回收后,回收过的 history 发给 stepfun 能正常返回、不撞 400(issue #201 的病根)。
 package agent
 
 import (

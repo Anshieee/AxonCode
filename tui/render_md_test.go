@@ -134,4 +134,3 @@ func TestRenderMarkdownGobRestore(t *testing.T) {
 		}
 	}
 }
-

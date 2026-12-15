@@ -13,7 +13,7 @@ func TestWebURLExposed(t *testing.T) {
 		{"http://[::1]:8080/?t=abc", false},
 		{"http://192.168.1.50:8080/?t=abc", true},
 		{"http://10.0.0.3:8080/?t=abc", true},
-		{"http://0.0.0.0:8080/?t=abc", true},     // 理论上不会回显 0.0.0.0,但若回显也应视为暴露
+		{"http://0.0.0.0:8080/?t=abc", true},        // 理论上不会回显 0.0.0.0,但若回显也应视为暴露
 		{"http://example.local:8080/?t=abc", false}, // 非 IP 域名:无从判断,不误报
 		{"::bad url::", false},
 	}

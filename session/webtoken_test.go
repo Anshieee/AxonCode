@@ -11,8 +11,8 @@ import (
 func TestWebTokenStableAndPersisted(t *testing.T) {
 	// 隔离 HOME,避免读到真实 ~/.axoncode。
 	tmp := t.TempDir()
-	t.Setenv("HOME", tmp)            // unix
-	t.Setenv("USERPROFILE", tmp)     // windows
+	t.Setenv("HOME", tmp)        // unix
+	t.Setenv("USERPROFILE", tmp) // windows
 
 	ws := filepath.Join(tmp, "proj")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
