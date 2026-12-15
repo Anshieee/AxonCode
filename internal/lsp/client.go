@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,18 +50,21 @@ type pipes struct {
 func (p pipes) Close() error { return errors.Join(p.WriteCloser.Close(), p.ReadCloser.Close()) }
 
 type client struct {
-	cmd     *exec.Cmd
-	conn    *jsonrpc2.Conn
-	root    string
-	dataDir string
-	pull    bool
-	uri     string
-	version int
+	cmd      *exec.Cmd
+	conn     *jsonrpc2.Conn
+	root     string
+	dataDir  string
+	pull     bool
+	uri      string
+	version  int
+	killOnce sync.Once
+	opened   map[string]bool
 	// The JSON-RPC reader publishes only for the current document.
-	mu       sync.Mutex
-	pending  string
-	expected int
-	updates  chan []diagnostic
+	mu        sync.Mutex
+	pending   string
+	expected  int
+	firstOpen bool
+	updates   chan []diagnostic
 }
 
 func start(ctx context.Context, cmd *exec.Cmd, root, server string) (*client, error) {
@@ -154,12 +159,15 @@ func (c *client) handle(_ context.Context, _ *jsonrpc2.Conn, r *jsonrpc2.Request
 		return nil, nil
 	case "textDocument/publishDiagnostics":
 		var p publication
-		if r.Params == nil || json.Unmarshal(*r.Params, &p) != nil {
+		if r.Params == nil || json.Unmarshal(*r.Params, &p) != nil || p.Diagnostics == nil {
 			return nil, nil
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.updates != nil && samePath(uriPath(p.URI), c.pending) && (p.Version == nil || *p.Version == c.expected) {
+		// After the first snapshot a delayed unversioned publication
+		// cannot be distinguished from a reply for the current edit.
+		if c.updates != nil && samePath(uriPath(p.URI), c.pending) &&
+			((p.Version == nil && c.firstOpen) || (p.Version != nil && *p.Version == c.expected)) {
 			select {
 			case <-c.updates:
 			default:
@@ -183,7 +191,17 @@ func (c *client) disconnected() bool {
 	}
 }
 
-func (c *client) kill() { _ = c.cmd.Process.Kill() }
+func (c *client) kill() {
+	c.killOnce.Do(func() {
+		// Windows batch launchers leave the actual server holding the pipes.
+		if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(c.cmd.Path), "cmd.exe") {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(c.cmd.Process.Pid)).Run()
+		}
+		_ = c.cmd.Process.Kill()
+	})
+}
 
 func (c *client) close() {
 	grace := time.Second
@@ -217,12 +235,21 @@ func (c *client) query(ctx context.Context, lang, path, text string, pos positio
 		c.uri = ""
 	}
 	c.version++
+	if c.opened == nil {
+		c.opened = make(map[string]bool)
+	}
+	key := uri
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
 	if op == "diagnostics" && !c.pull {
 		c.mu.Lock()
+		c.firstOpen = !c.opened[key]
 		c.pending, c.expected, c.updates = path, c.version, make(chan []diagnostic, 1)
 		c.mu.Unlock()
 		defer func() { c.mu.Lock(); c.updates = nil; c.mu.Unlock() }()
 	}
+	c.opened[key] = true
 	if c.uri == "" {
 		err = c.conn.Notify(ctx, "textDocument/didOpen", object{"textDocument": object{
 			"uri": uri, "languageId": lang, "version": c.version, "text": text,
@@ -246,10 +273,22 @@ func (c *client) query(ctx context.Context, lang, path, text string, pos positio
 		params["context"] = object{"includeDeclaration": false}
 	}
 	var raw json.RawMessage
-	if err = c.conn.Call(ctx, method, params, &raw); err != nil {
+	if err = c.call(ctx, method, params, &raw); err != nil {
 		return nil, err
 	}
 	return locations(c.root, raw)
+}
+
+func (c *client) call(ctx context.Context, method string, params object, result any) error {
+	id := jsonrpc2.ID{Str: fmt.Sprintf("query-%d", c.version), IsString: true}
+	w, err := c.conn.DispatchCall(ctx, method, params, jsonrpc2.PickID(id))
+	if err != nil {
+		return err
+	}
+	if err = w.Wait(ctx, result); err != nil && ctx.Err() != nil {
+		_ = c.conn.Notify(context.Background(), "$/cancelRequest", object{"id": id})
+	}
+	return err
 }
 
 func locations(root string, raw json.RawMessage) ([]Item, error) {
@@ -287,8 +326,11 @@ func (c *client) diagnostics(ctx context.Context, path string, doc object) ([]It
 	var ds []diagnostic
 	if c.pull {
 		var result struct{ Items []diagnostic }
-		if err := c.conn.Call(ctx, "textDocument/diagnostic", object{"textDocument": doc}, &result); err != nil {
+		if err := c.call(ctx, "textDocument/diagnostic", object{"textDocument": doc}, &result); err != nil {
 			return nil, err
+		}
+		if result.Items == nil {
+			return nil, ErrPending
 		}
 		ds = result.Items
 	} else {
@@ -312,7 +354,7 @@ func (c *client) diagnostics(ctx context.Context, path string, doc object) ([]It
 				timer.Reset(250 * time.Millisecond)
 			case <-timer.C:
 				if !received {
-					return nil, errors.New("语言服务器未返回当前文件的诊断，请稍后重试")
+					return nil, ErrPending
 				}
 				break wait
 			}
