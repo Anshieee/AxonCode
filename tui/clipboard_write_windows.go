@@ -64,7 +64,7 @@ func writeClipboardText(text string) error {
 		return errors.New("GlobalLock failed")
 	}
 	// GlobalLock 返回内核全局内存指针,解锁前稳定;拷贝完即不再持有(同 readClipboardImage 的注释)。
-	copy(unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16)), u16)
+	procMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&u16[0])), size)
 	procGlobalUnlock.Call(h)
 
 	// SetClipboardData 成功后,该内存所有权移交系统,不能再 GlobalFree;失败才需自己释放。
