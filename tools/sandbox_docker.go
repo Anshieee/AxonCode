@@ -98,7 +98,7 @@ func EnsureDockerContainer() (string, error) {
 			return "", fmt.Errorf("容器 %s 的 AxonCode 工作区标签不匹配，拒绝复用", name)
 		}
 		if fields[2] != image {
-			return "", fmt.Errorf("容器 %s 实际镜像为 %s，配置为 %s；请确认容器未被使用后将其重命名再重试", name, fields[2], image)
+			return "", fmt.Errorf("容器 %s 实际镜像为 %s，配置为 %s。确认没有会话使用该容器后，运行 docker rename %s %s-old 再重试", name, fields[2], image, fields[0], name)
 		}
 		id := fields[0]
 		if fields[1] == "true" {
@@ -143,13 +143,17 @@ func EnsureDockerContainer() (string, error) {
 func StopSandboxContainer() {
 	dockerMu.Lock()
 	defer dockerMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	// 每个容器独立计时，避免单次超时跳过后续清理。
+	cleanup := func(args ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "docker", args...).Run()
+	}
 	for id := range createdContainers {
-		_ = exec.CommandContext(ctx, "docker", "rm", "-f", id).Run()
+		cleanup("rm", "-f", id)
 	}
 	for id := range startedContainers {
-		_ = exec.CommandContext(ctx, "docker", "stop", id).Run()
+		cleanup("stop", id)
 	}
 	clear(createdContainers)
 	clear(startedContainers)

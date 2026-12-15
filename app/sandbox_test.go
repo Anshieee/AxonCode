@@ -122,7 +122,7 @@ func TestSandboxEntrypoints(t *testing.T) {
 						}
 						if _, err := tools.EnsureDockerContainer(); (err != nil) != (mode == "mismatch" || mode == "foreign") {
 							t.Errorf("unexpected container result: %v", err)
-						} else if mode == "mismatch" && (!strings.Contains(err.Error(), "wrong:1") || !strings.Contains(err.Error(), image)) {
+						} else if mode == "mismatch" && (!strings.Contains(err.Error(), "wrong:1") || !strings.Contains(err.Error(), image) || !strings.Contains(err.Error(), "docker rename existing-id ")) {
 							t.Error(err)
 						}
 					} else if want == tools.SandboxOff {
@@ -208,8 +208,14 @@ func TestSandboxEntrypoints(t *testing.T) {
 					t.Fatalf("unexpected host starts: %q", calls)
 				}
 				if mode == "switch" {
-					if strings.Count(calls, "run -d") != 2 || !strings.Contains(calls, "rm -f test-container-id-custom:1") || !strings.Contains(calls, "rm -f test-container-id-custom:2") {
+					if strings.Count(calls, "run -d") != 2 {
 						t.Fatal(calls)
+					}
+					for _, img := range []string{"custom:1", "custom:2"} {
+						mount := "-v " + dir + ":/workspace -w /workspace " + img + " "
+						if !strings.Contains(calls, mount) || !strings.Contains(calls, "rm -f test-container-id-"+img+"\n") {
+							t.Fatalf("unexpected mount or cleanup for %s: %s", img, calls)
+						}
 					}
 				} else if mode == "docker" || mode == "cancel" || mode == "docker-error" {
 					if !strings.Contains(calls, "-v "+dir+":/workspace -w /workspace custom:7 ") || !strings.Contains(calls, "rm -f test-container-id") {
