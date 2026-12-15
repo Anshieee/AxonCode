@@ -119,6 +119,19 @@ func serverTimeout(server string) time.Duration {
 	return 20 * time.Second
 }
 
+// An automatic edit cannot start a server. Avoid even opening the workspace
+// unless a worker for this language could already own the document.
+func (m *Manager) hasWorker(server string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key := range m.workers {
+		if key.server == server {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 	lang, ok := languages[strings.ToLower(filepath.Ext(q.Path))]
 	if !ok {
@@ -137,6 +150,9 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 	if !filepath.IsLocal(path) {
 		return nil, fmt.Errorf("%w: 只允许工作区内的文件", ErrInput)
 	}
+	if q.ActiveOnly && !m.hasWorker(lang.server) {
+		return nil, m.ctx.Err()
+	}
 	q.Path = path
 	// Resolve before locking: unrelated projects must be able to start in parallel.
 	project, err := projectForFile(ctx, m.root, path, lang.server)
@@ -147,6 +163,10 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInput, err)
 	}
 	key := project.projectKey
+	// Fold only the lookup key. Keep the original spelling for cwd and LSP URIs.
+	if runtime.GOOS == "windows" {
+		key.dir = strings.ToLower(key.dir)
+	}
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
 		m.mu.Unlock()
@@ -160,7 +180,7 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 		}
 		jobs = make(chan request)
 		m.workers[key] = jobs
-		m.wg.Go(func() { m.serve(jobs, filepath.Join(m.root, key.dir)) })
+		m.wg.Go(func() { m.serve(jobs, filepath.Join(m.root, project.dir)) })
 	}
 	m.mu.Unlock()
 	r := request{ctx, lang, q, make(chan response, 1)}

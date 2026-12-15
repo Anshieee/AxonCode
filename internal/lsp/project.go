@@ -132,8 +132,9 @@ func csharpMarkers(ctx context.Context, f *os.File, remaining *int) ([]string, e
 		// Share one budget across ancestors. Probe one extra entry to distinguish
 		// exact EOF from truncation. Never guess a parent from incomplete evidence.
 		entries, err := f.ReadDir(min(64, *remaining+1))
-		if len(entries) > *remaining {
-			return nil, fmt.Errorf("C# 项目标记扫描超出目录项预算，请在更具体的项目目录打开工作区")
+		truncated := len(entries) > *remaining
+		if truncated {
+			entries = entries[:*remaining]
 		}
 		*remaining -= len(entries)
 		for _, e := range entries {
@@ -141,7 +142,11 @@ func csharpMarkers(ctx context.Context, f *os.File, remaining *int) ([]string, e
 				names = append(names, e.Name())
 			}
 		}
-		if err == io.EOF {
+		// A single marker fixes the nearest root even if the list is incomplete.
+		if truncated && len(names) == 0 {
+			return nil, fmt.Errorf("C# 项目标记扫描超出目录项预算，请在更具体的项目目录打开工作区")
+		}
+		if truncated || err == io.EOF {
 			slices.Sort(names)
 			return names, nil
 		}

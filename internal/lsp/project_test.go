@@ -3,9 +3,12 @@ package lsp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +110,14 @@ func TestSubprojectClients(t *testing.T) {
 			t.Fatal(hits)
 		}
 	}
+	if runtime.GOOS == "windows" {
+		if _, err := os.Stat(filepath.Join(root, "ONE", "src", "a.go")); err == nil {
+			hits, err := m.Query(t.Context(), Query{Path: "ONE/src/a.go", Op: "diagnostics", ActiveOnly: true})
+			if err != nil || len(hits) != 1 {
+				t.Fatalf("case variant missed active worker: %v %v", hits, err)
+			}
+		}
+	}
 	if len(launched) != 2 || launched[0] != filepath.Join(root, "one") || launched[1] != filepath.Join(root, "two") {
 		t.Fatal(launched)
 	}
@@ -129,7 +140,7 @@ func TestProjectCancellation(t *testing.T) {
 
 func TestCSharpAncestorBudget(t *testing.T) {
 	root := t.TempDir()
-	fixture(t, root, "app/src/a.cs", "app/a.csproj", "app/b.csproj")
+	fixture(t, root, "app/src/a.cs", "app/a.txt", "app/b.txt")
 	remaining := 2
 	for _, dir := range []string{"app/src", "app"} {
 		f, err := os.Open(filepath.Join(root, dir))
@@ -231,5 +242,45 @@ func TestIndependentProjectStartup(t *testing.T) {
 	hits, err := m.Query(ctx, Query{Path: "two/b.go", Op: "diagnostics"})
 	if err != nil || len(hits) != 1 || filepath.ToSlash(hits[0].Path) != "two/b.go" {
 		t.Fatal(hits, err)
+	}
+}
+
+func TestInactiveEditSkipsDiscovery(t *testing.T) {
+	// A missing workspace makes any attempt to inspect the filesystem observable.
+	m := New(filepath.Join(t.TempDir(), "missing"), direct)
+	defer m.Close()
+	q := Query{Path: "file.cs", Op: "diagnostics", ActiveOnly: true}
+	check := func() {
+		t.Helper()
+		if hits, err := m.Query(t.Context(), q); hits != nil || err != nil {
+			t.Fatal(hits, err)
+		}
+	}
+	check()
+	m.workers[projectKey{"gopls", "."}] = make(chan request)
+	check()
+	q.Path = "../file.cs"
+	if _, err := m.Query(t.Context(), q); !errors.Is(err, ErrInput) {
+		t.Fatal(err)
+	}
+}
+
+func TestCSharpMarkerBeforeTruncation(t *testing.T) {
+	root := t.TempDir()
+	// Every entry matches, so filesystem enumeration order cannot affect the test.
+	for i := range 70 {
+		fixture(t, root, fmt.Sprintf("app%02d.csproj", i))
+	}
+	for _, limit := range []int{1, 64, 65} {
+		f, err := os.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		remaining := limit
+		names, err := csharpMarkers(t.Context(), f, &remaining)
+		f.Close()
+		if err != nil || remaining != 0 || len(names) != limit || !slices.IsSorted(names) {
+			t.Fatalf("limit %d: %v %v", limit, names, err)
+		}
 	}
 }
