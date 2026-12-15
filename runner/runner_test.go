@@ -67,10 +67,10 @@ func TestWorkflowUsesTheSameTurnAndStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	r := New(Options{})
-	turn, err := r.StartWorkflow(ctx, Request{
+	// This checks the completed turn and stored history, not the time taken
+	// to compile QuickJS on the first workflow in a race-instrumented process.
+	turn, err := r.StartWorkflow(t.Context(), Request{
 		Workspace: workspace, Session: sess, UserText: "run report",
 		History: []agent.ChatMessage{{Role: "user", Content: "run report"}},
 	}, &workflow.Script{

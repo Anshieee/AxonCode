@@ -207,29 +207,34 @@ func TestNoResumeKeepsCleanStartup(t *testing.T) {
 
 func TestWorkflowChildCancellation(t *testing.T) {
 	started := make(chan struct{})
+	disconnected := make(chan struct{})
 	var once sync.Once
+	ctx := t.Context()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
 		w.(http.Flusher).Flush()
-		once.Do(func() { close(started) })
-		select {
-		case <-r.Context().Done():
-		case <-time.After(8 * time.Second):
-		}
+		once.Do(func() {
+			close(started)
+			select {
+			case <-r.Context().Done():
+				close(disconnected)
+			case <-ctx.Done():
+			}
+		})
 	}))
 	t.Cleanup(srv.Close)
 	s := testService(t, srv.URL)
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
-	defer cancel()
 	script := &workflow.Script{Name: "child-cancel", Source: "export default async function main(args){return await agent('wait')}"}
 	if _, err := s.Send(ctx, Input{Text: "/workflow child-cancel", Workflow: script}); err != nil {
 		t.Fatal(err)
 	}
+	// QuickJS may compile WASM on the first run. Its startup watchdog must
+	// never cancel the parent turn and accidentally satisfy this test.
 	select {
 	case <-started:
-	case <-ctx.Done():
-		t.Fatal("no child request")
+	case <-time.After(time.Minute):
+		t.Fatalf("no child request; task: %+v", s.Snapshot().Task)
 	}
 	st := s.Snapshot()
 	if len(st.Children) != 1 || st.Children[0].Status != "running" {
@@ -238,8 +243,13 @@ func TestWorkflowChildCancellation(t *testing.T) {
 	if err := s.CancelChild(st.Children[0].ID); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-disconnected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceling the child did not interrupt its HTTP request")
+	}
 	waitIdle(t, s)
-	if got := s.Snapshot(); got.Children[0].Status != "interrupted" || got.Status == "done" {
+	if got := s.Snapshot(); len(got.Children) != 1 || got.Children[0].Status != "interrupted" || got.Status == "done" {
 		t.Fatalf("cancel lost %+v", got.Task)
 	}
 }
