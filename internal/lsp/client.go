@@ -50,15 +50,15 @@ type pipes struct {
 func (p pipes) Close() error { return errors.Join(p.WriteCloser.Close(), p.ReadCloser.Close()) }
 
 type client struct {
-	cmd      *exec.Cmd
-	conn     *jsonrpc2.Conn
-	root     string
-	dataDir  string
-	pull     bool
-	uri      string
-	version  int
-	killOnce sync.Once
-	opened   map[string]bool
+	cmd             *exec.Cmd
+	conn            *jsonrpc2.Conn
+	root, workspace string
+	dataDir         string
+	pull            bool
+	uri             string
+	version         int
+	killOnce        sync.Once
+	opened          map[string]bool
 	// The JSON-RPC reader publishes only for the current document.
 	mu        sync.Mutex
 	pending   string
@@ -67,7 +67,7 @@ type client struct {
 	updates   chan []diagnostic
 }
 
-func start(ctx context.Context, cmd *exec.Cmd, root, server string) (*client, error) {
+func start(ctx context.Context, cmd *exec.Cmd, root, workspace, server string) (*client, error) {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -82,7 +82,7 @@ func start(ctx context.Context, cmd *exec.Cmd, root, server string) (*client, er
 		stream.Close()
 		return nil, err
 	}
-	c := &client{cmd: cmd, root: root}
+	c := &client{cmd: cmd, root: root, workspace: workspace}
 	handler := jsonrpc2.HandlerWithError(c.handle).SuppressErrClosed()
 	c.conn = jsonrpc2.NewConn(context.Background(), stream, handler, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
 	abort := context.AfterFunc(ctx, c.kill)
@@ -276,7 +276,7 @@ func (c *client) query(ctx context.Context, lang, path, text string, pos positio
 	if err = c.call(ctx, method, params, &raw); err != nil {
 		return nil, err
 	}
-	return locations(c.root, raw)
+	return locations(c.workspace, raw)
 }
 
 func (c *client) call(ctx context.Context, method string, params object, result any) error {
@@ -362,7 +362,7 @@ func (c *client) diagnostics(ctx context.Context, path string, doc object) ([]It
 	}
 	items := make([]Item, 0, len(ds))
 	for _, d := range ds {
-		it := item(c.root, path, d.Range.Start)
+		it := item(c.workspace, path, d.Range.Start)
 		it.Severity, it.Message = d.Severity, strings.TrimSpace(d.Message)
 		items = append(items, it)
 	}

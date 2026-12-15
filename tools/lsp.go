@@ -19,8 +19,9 @@ import (
 // a language server started with the previous mode's permissions.
 var semantic struct {
 	sync.Mutex
-	root    string
-	manager *lsp.Manager
+	root      string
+	manager   *lsp.Manager
+	inventory lsp.Inventory
 }
 
 func setLSPRoot(root string) {
@@ -28,6 +29,10 @@ func setLSPRoot(root string) {
 	defer semantic.Unlock()
 	closeServersLocked()
 	semantic.root = root
+	semantic.inventory = lsp.Inventory{}
+	if root != "" && os.Getenv("AXONCODE_LSP") != "off" {
+		semantic.inventory = lsp.Detect(root)
+	}
 }
 
 func CloseLSP() { setLSPRoot("") }
@@ -171,4 +176,21 @@ func EditDiagnostics(ctx context.Context, path string) string {
 		return ""
 	}
 	return "\n" + formatLSP("diagnostics", problems, 8)
+}
+
+func lspProjects(ctx context.Context, path string, max int) ToolResult {
+	semantic.Lock()
+	root, inventory := semantic.root, semantic.inventory
+	semantic.Unlock()
+	if root == "" || os.Getenv("AXONCODE_LSP") == "off" {
+		return ToolResult{Output: "LSP 未启用"}
+	}
+	if path == "" {
+		return ToolResult{Success: true, Output: inventory.Report(max)}
+	}
+	result, err := lsp.Explain(ctx, root, path)
+	if err != nil {
+		return ToolResult{Output: err.Error()}
+	}
+	return ToolResult{Success: true, Output: result}
 }

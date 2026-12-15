@@ -70,7 +70,7 @@ type Item struct {
 
 type Command func(root, executable string, args ...string) *exec.Cmd
 
-// One worker owns each server, including its document state and startup.
+// One worker owns each project/server pair, including its document state and startup.
 // A caller can stop waiting even when initialization or a pipe write blocks.
 // Queue time counts toward the caller's budget. Keep document changes and
 // their queries together so another request cannot replace the snapshot.
@@ -81,7 +81,7 @@ type Manager struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	mu             sync.Mutex
-	workers        map[string]chan request
+	workers        map[projectKey]chan request
 	wg             sync.WaitGroup
 }
 
@@ -101,7 +101,7 @@ func New(root string, command Command) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		root: root, command: command, startupTimeout: serverTimeout,
-		ctx: ctx, cancel: cancel, workers: make(map[string]chan request),
+		ctx: ctx, cancel: cancel, workers: make(map[projectKey]chan request),
 	}
 }
 
@@ -138,20 +138,29 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 		return nil, fmt.Errorf("%w: 只允许工作区内的文件", ErrInput)
 	}
 	q.Path = path
+	// Resolve before locking: unrelated projects must be able to start in parallel.
+	project, err := projectForFile(ctx, m.root, path, lang.server)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", ErrInput, err)
+	}
+	key := project.projectKey
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
 		m.mu.Unlock()
 		return nil, m.ctx.Err()
 	}
-	jobs := m.workers[lang.server]
+	jobs := m.workers[key]
 	if jobs == nil {
 		if q.ActiveOnly {
 			m.mu.Unlock()
 			return nil, nil
 		}
 		jobs = make(chan request)
-		m.workers[lang.server] = jobs
-		m.wg.Go(func() { m.serve(jobs) })
+		m.workers[key] = jobs
+		m.wg.Go(func() { m.serve(jobs, filepath.Join(m.root, key.dir)) })
 	}
 	m.mu.Unlock()
 	r := request{ctx, lang, q, make(chan response, 1)}
@@ -173,6 +182,7 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 }
 
 type serverState struct {
+	root    string
 	client  *client
 	retryAt time.Time
 	failure error
@@ -188,8 +198,8 @@ func (s *serverState) failed(err error) {
 	s.retryAt = time.Now().Add(5 * time.Second)
 }
 
-func (m *Manager) serve(jobs <-chan request) {
-	var s serverState
+func (m *Manager) serve(jobs <-chan request, root string) {
+	s := serverState{root: root}
 	for {
 		var disconnected <-chan struct{}
 		if s.client != nil {
@@ -236,7 +246,7 @@ func (m *Manager) run(s *serverState, r request) ([]Item, error) {
 		if time.Now().Before(s.retryAt) {
 			return nil, s.failure
 		}
-		s.client, err = m.launch(lang)
+		s.client, err = m.launch(lang, s.root)
 		if err != nil {
 			s.failed(err)
 			return nil, err
@@ -265,7 +275,7 @@ func (m *Manager) run(s *serverState, r request) ([]Item, error) {
 	return items, err
 }
 
-func (m *Manager) launch(lang language) (*client, error) {
+func (m *Manager) launch(lang language, root string) (*client, error) {
 	ctx, cancel := context.WithTimeout(m.ctx, m.startupTimeout(lang.server))
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -285,8 +295,8 @@ func (m *Manager) launch(lang language) (*client, error) {
 		}
 		args = []string{"-data", dataDir}
 	}
-	cmd := m.command(m.root, exe, args...)
-	c, err := start(ctx, cmd, m.root, lang.server)
+	cmd := m.command(root, exe, args...)
+	c, err := start(ctx, cmd, root, m.root, lang.server)
 	if err != nil {
 		if dataDir != "" {
 			removeJDTData(dataDir)

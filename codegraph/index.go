@@ -58,6 +58,9 @@ var skipDirs = map[string]bool{
 	"migrations": true,
 }
 
+// ShouldSkipDir shares the graph's directory exclusions with project discovery.
+func ShouldSkipDir(name string) bool { return shouldSkipDir(name) }
+
 // shouldSkipDir 判断遍历时是否跳过该目录:命中 skipDirs(**大小写不敏感**)或以 "." 开头。
 // 大小写不敏感是关键(issue #115):Windows/macOS 文件系统大小写不敏感,目录可能叫 Vendor /
 // Node_Modules / VENDOR 等;若按原大小写精确匹配,这些依赖目录会漏跳被索引,大仓直接 OOM。
@@ -150,6 +153,9 @@ var projectMarkers = []string{
 	"go.mod", "package.json", "Cargo.toml", "pyproject.toml", "setup.py",
 	"pom.xml", "build.gradle", "composer.json", "Gemfile", "CMakeLists.txt",
 }
+
+// ForbiddenRoot returns the graph's safety decision without building an index.
+func ForbiddenRoot(root string) bool { forbidden, _, _ := classifyRoot(root); return forbidden }
 
 // classifyRoot 判定一个目录作为图谱根的安全等级。纯函数(只读文件系统),便于测试。
 //

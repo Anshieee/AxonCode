@@ -166,9 +166,10 @@ func TestBoundaries(t *testing.T) {
 			t.Fatal(path)
 		}
 	}
+	fixture(t, root, "a.go")
 	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 	defer cancel()
-	m.workers["gopls"] = make(chan request)
+	m.workers[projectKey{"gopls", "."}] = make(chan request)
 	_, err := m.Query(ctx, Query{Path: "a.go", Op: "diagnostics"})
 	if err != context.DeadlineExceeded {
 		t.Fatal(err)
