@@ -13,7 +13,7 @@ import (
 )
 
 // Docker 沙箱后端:命令在常驻容器里跑(workspace 绑定挂载到 /workspace),真隔离。
-// 容器按 workspace 命名复用;首次用时拉镜像 + 起容器;axoncode 退出时删容器。
+// 容器按 workspace 和镜像命名复用，切换镜像不打断其他进程。
 // 跨三平台靠 docker CLI(mac/win 用 Docker Desktop,linux 原生)。
 
 const dockerMount = "/workspace" // 容器内挂载点
@@ -23,8 +23,8 @@ var (
 	sbImage     atomic_string // 容器镜像(默认 ubuntu:24.04,/sandbox docker <image> 可换)
 	dockerMu    sync.Mutex    // 串行化容器生命周期操作
 	// 只回收本次会话创建或启动的容器，避免影响同一工作区的其他进程。
-	createdContainer string
-	startedContainer string
+	createdContainers = make(map[string]bool)
+	startedContainers = make(map[string]bool)
 )
 
 // atomic_string 是个极简的并发安全字符串(避免引入 atomic.Value 的类型断言样板)。
@@ -53,7 +53,7 @@ func SandboxDockerImage() string {
 	return "ubuntu:24.04"
 }
 
-// SetSandboxDockerImage 设置容器镜像。换镜像意味着下次用容器要重建(由调用方决定时机)。
+// SetSandboxDockerImage 设置下次执行命令时使用的镜像。
 func SetSandboxDockerImage(image string) { sbImage.Store(strings.TrimSpace(image)) }
 
 // DockerAvailable 探测 docker 是否可用(已装且 daemon 在跑)。3s 超时,不挂死。
@@ -69,10 +69,9 @@ func DockerAvailable() error {
 	return nil
 }
 
-// sandboxContainerName 按 workspace 路径派生稳定容器名,便于复用。
-func sandboxContainerName() string {
-	h := sha1.Sum([]byte(sbWorkspace.Load()))
-	return "axoncode-sbx-" + hex.EncodeToString(h[:])[:12]
+func sandboxKey(value string) string {
+	h := sha1.Sum([]byte(value))
+	return hex.EncodeToString(h[:])[:12]
 }
 
 // EnsureDockerContainer 保证容器在跑(没有则建、停了则启),返回容器 ID。串行化,避免并发重复建。
@@ -84,16 +83,22 @@ func EnsureDockerContainer() (string, error) {
 	if ws == "" {
 		return "", fmt.Errorf("workspace 未设置,无法挂载")
 	}
-	name := sandboxContainerName()
+	image := SandboxDockerImage()
+	workspace := sandboxKey(ws)
+	name := "axoncode-sbx-" + workspace + "-" + sandboxKey(image)
 
-	// 容器名只包含工作区信息，复用前还要核对镜像。按 ID 操作，避免误停同名新容器。
+	// 旧版只按工作区命名。保留旧容器，避免误删其他会话的资源。
+	const format = `{{.Id}} {{.State.Running}} {{.Config.Image}} {{index .Config.Labels "axoncode-sandbox"}} {{index .Config.Labels "axoncode-workspace"}}`
 	probe, done := context.WithTimeout(context.Background(), 5*time.Second)
-	info, err := exec.CommandContext(probe, "docker", "inspect", "--type", "container", "-f", "{{.Id}} {{.State.Running}} {{.Config.Image}}", name).Output()
+	info, err := exec.CommandContext(probe, "docker", "inspect", "--type", "container", "-f", format, name).Output()
 	done()
 	if err == nil {
 		fields := strings.Fields(string(info))
-		if len(fields) != 3 || fields[2] != SandboxDockerImage() {
-			return "", fmt.Errorf("无法确认 Docker 容器 %s 使用配置的镜像 %s", name, SandboxDockerImage())
+		if len(fields) != 5 || fields[3] != "1" || fields[4] != workspace {
+			return "", fmt.Errorf("容器 %s 的 AxonCode 工作区标签不匹配，拒绝复用", name)
+		}
+		if fields[2] != image {
+			return "", fmt.Errorf("容器 %s 实际镜像为 %s，配置为 %s；请确认容器未被使用后将其重命名再重试", name, fields[2], image)
 		}
 		id := fields[0]
 		if fields[1] == "true" {
@@ -104,7 +109,9 @@ func EnsureDockerContainer() (string, error) {
 		if out, err := exec.CommandContext(ctx, "docker", "start", id).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("启动已有容器失败:%s", strings.TrimSpace(string(out)))
 		}
-		startedContainer = id
+		if !createdContainers[id] {
+			startedContainers[id] = true
+		}
 		return id, nil
 	}
 
@@ -114,9 +121,10 @@ func EnsureDockerContainer() (string, error) {
 	args := []string{
 		"run", "-d", "--name", name,
 		"--label", "axoncode-sandbox=1",
+		"--label", "axoncode-workspace=" + workspace,
 		"-v", ws + ":" + dockerMount,
 		"-w", dockerMount,
-		SandboxDockerImage(),
+		image,
 		"sleep", "infinity",
 	}
 	out, err := exec.CommandContext(ctx, "docker", args...).Output()
@@ -124,10 +132,11 @@ func EnsureDockerContainer() (string, error) {
 		if exit, ok := err.(*exec.ExitError); ok {
 			out = exit.Stderr
 		}
-		return "", fmt.Errorf("创建容器失败(镜像 %s): %w %s", SandboxDockerImage(), err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("创建容器失败(镜像 %s): %w %s", image, err, strings.TrimSpace(string(out)))
 	}
-	createdContainer = strings.TrimSpace(string(out))
-	return createdContainer, nil
+	id := strings.TrimSpace(string(out))
+	createdContainers[id] = true
+	return id, nil
 }
 
 // StopSandboxContainer 删除本次创建的容器，已有容器只恢复为停止状态。
@@ -136,12 +145,14 @@ func StopSandboxContainer() {
 	defer dockerMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if createdContainer != "" {
-		_ = exec.CommandContext(ctx, "docker", "rm", "-f", createdContainer).Run()
-	} else if startedContainer != "" {
-		_ = exec.CommandContext(ctx, "docker", "stop", startedContainer).Run()
+	for id := range createdContainers {
+		_ = exec.CommandContext(ctx, "docker", "rm", "-f", id).Run()
 	}
-	createdContainer, startedContainer = "", ""
+	for id := range startedContainers {
+		_ = exec.CommandContext(ctx, "docker", "stop", id).Run()
+	}
+	clear(createdContainers)
+	clear(startedContainers)
 }
 
 // containerWorkdir 把宿主 cwd 换算成容器内路径(挂载点下)。cwd 为空或不在 workspace 内 → /workspace。

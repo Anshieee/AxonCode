@@ -44,7 +44,7 @@ func initSandbox() (string, error) {
 	tools.SetSandboxMode(mode)
 	if mode == tools.SandboxDocker {
 		if err := tools.DockerAvailable(); err != nil {
-			return "", fmt.Errorf("Docker 沙箱不可用: %w", err)
+			return "", fmt.Errorf("Docker 沙箱不可用: %w。请启动 Docker 后重试；如需改用本机执行，请将 ~/.axoncode/meta.json 中的 sandbox 设为 \"native\"", err)
 		}
 	}
 	tools.SetSandboxWorkspace(wd)

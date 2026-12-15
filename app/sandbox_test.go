@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,12 +12,18 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"axoncode/agent"
 	"axoncode/tools"
 )
+
+func TestMain(m *testing.M) {
+	tools.RunSandboxTrampolineIfRequested()
+	os.Exit(m.Run())
+}
 
 func TestSandboxEntrypoints(t *testing.T) {
 	bin := t.TempDir()
@@ -46,9 +53,11 @@ func TestSandboxEntrypoints(t *testing.T) {
 		return tools.CodeGraph(map[string]any{"op": "diagnostics", "path": "sample.go"})
 	}
 	for _, entry := range []string{"exec", "open"} {
-		cases := []string{"missing", "docker", "off", "native", "running", "stopped", "mismatch", "down"}
+		cases := []string{"missing", "docker", "off", "native", "running", "stopped", "mismatch", "foreign", "down"}
 		if entry == "exec" {
-			cases = append(cases, "cancel", "error")
+			cases = append(cases, "cancel", "error", "docker-error")
+		} else {
+			cases = append(cases, "switch")
 		}
 		for _, mode := range cases {
 			t.Run(entry+"/"+mode, func(t *testing.T) {
@@ -71,7 +80,9 @@ func TestSandboxEntrypoints(t *testing.T) {
 						t.Fatal(err)
 					}
 					want = tools.SandboxNative
-				case "docker", "running", "stopped", "mismatch", "down", "cancel":
+				case "switch":
+					want = tools.SandboxNative
+				case "docker", "running", "stopped", "mismatch", "foreign", "down", "cancel", "docker-error":
 					want = tools.SandboxDocker
 					image = "custom:7"
 				case "error":
@@ -109,8 +120,10 @@ func TestSandboxEntrypoints(t *testing.T) {
 						if r := diagnostics(); r.Success || !strings.Contains(r.Output, "Docker") {
 							t.Errorf("diagnostics: %+v", r)
 						}
-						if _, err := tools.EnsureDockerContainer(); (err != nil) != (mode == "mismatch") {
+						if _, err := tools.EnsureDockerContainer(); (err != nil) != (mode == "mismatch" || mode == "foreign") {
 							t.Errorf("unexpected container result: %v", err)
+						} else if mode == "mismatch" && (!strings.Contains(err.Error(), "wrong:1") || !strings.Contains(err.Error(), image)) {
+							t.Error(err)
 						}
 					} else if want == tools.SandboxOff {
 						diagnostics()
@@ -121,6 +134,9 @@ func TestSandboxEntrypoints(t *testing.T) {
 					w, err = Open(models)
 					if err == nil {
 						check()
+						if mode == "switch" {
+							testSandboxSwitch(t, w, log, diagnostics)
+						}
 						w.Close()
 					}
 				} else {
@@ -141,7 +157,13 @@ func TestSandboxEntrypoints(t *testing.T) {
 					if mode == "error" {
 						prompt = ""
 					}
+					if mode == "docker-error" {
+						cfg.Flash.BaseURL = sandboxErrorServer(t)
+					}
 					err = Execute(ctx, cfg, prompt, func(string) {
+						if mode == "docker-error" {
+							return
+						}
 						check()
 						if mode == "cancel" {
 							cancel()
@@ -150,7 +172,7 @@ func TestSandboxEntrypoints(t *testing.T) {
 				}
 				switch mode {
 				case "down":
-					if err == nil || !strings.Contains(err.Error(), "Docker") || checked || tools.CurrentSandboxMode() != tools.SandboxDocker {
+					if err == nil || !strings.Contains(err.Error(), "meta.json") || checked || tools.CurrentSandboxMode() != tools.SandboxDocker {
 						t.Fatalf("docker unavailable: %v", err)
 					}
 				case "cancel":
@@ -160,6 +182,10 @@ func TestSandboxEntrypoints(t *testing.T) {
 				case "error":
 					if err == nil {
 						t.Fatal("expected empty input error")
+					}
+				case "docker-error":
+					if err == nil || !strings.Contains(err.Error(), "mock failure") {
+						t.Fatalf("expected model error, got %v", err)
 					}
 				default:
 					if err != nil || !checked {
@@ -175,13 +201,17 @@ func TestSandboxEntrypoints(t *testing.T) {
 				}
 				calls := string(data)
 				wantStarts := 0
-				if mode == "off" {
+				if mode == "off" || mode == "switch" {
 					wantStarts = 1
 				}
 				if strings.Count(calls, "gopls\n") != wantStarts {
 					t.Fatalf("unexpected host starts: %q", calls)
 				}
-				if mode == "docker" || mode == "cancel" {
+				if mode == "switch" {
+					if strings.Count(calls, "run -d") != 2 || !strings.Contains(calls, "rm -f test-container-id-custom:1") || !strings.Contains(calls, "rm -f test-container-id-custom:2") {
+						t.Fatal(calls)
+					}
+				} else if mode == "docker" || mode == "cancel" || mode == "docker-error" {
 					if !strings.Contains(calls, "-v "+dir+":/workspace -w /workspace custom:7 ") || !strings.Contains(calls, "rm -f test-container-id") {
 						t.Fatal(calls)
 					}
@@ -194,4 +224,59 @@ func TestSandboxEntrypoints(t *testing.T) {
 			})
 		}
 	}
+}
+
+func testSandboxSwitch(t *testing.T, w *Workspace, log string, diagnostics func() tools.ToolResult) {
+	t.Helper()
+	if r := diagnostics(); !r.Success {
+		t.Error(r)
+	}
+	for _, image := range []string{"custom:1", "custom:2", "custom:1"} {
+		if err := w.SetDockerImage(image); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := w.SetControl("sandbox", "docker"); err != nil {
+			t.Error(err)
+			return
+		}
+		if data, err := os.ReadFile(log); err != nil || !strings.Contains(string(data), "shutdown") {
+			t.Errorf("native server not shut down: %s %v", data, err)
+		}
+		if r := diagnostics(); r.Success || !strings.Contains(r.Output, "Docker") {
+			t.Error(r)
+		}
+		if id, err := tools.EnsureDockerContainer(); err != nil || id != "test-container-id-"+image {
+			t.Errorf("image %s got %q %v", image, id, err)
+		}
+	}
+}
+
+// Run both tools through the model loop before failing the final request.
+func sandboxErrorServer(t *testing.T) string {
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var name, args string
+		switch step.Add(1) {
+		case 1:
+			name, args = "CodeGraph", `{"op":"diagnostics","path":"sample.go"}`
+		case 2:
+			if !strings.Contains(string(body), "LSP 未启用") {
+				t.Error("missing Docker diagnostics result")
+			}
+			name, args = "Bash", `{"command":"echo hello"}`
+		default:
+			if !strings.Contains(string(body), "sandbox-command-output") {
+				t.Error("missing sandbox command output")
+			}
+			http.Error(w, `{"error":{"message":"mock failure"}}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_%s","type":"function","function":{"name":%q,"arguments":%q}}]}}]}`+"\n\n", name, name, args)
+		fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
