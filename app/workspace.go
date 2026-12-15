@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,14 +30,44 @@ type Workspace struct {
 	Orphaned  []session.OrphanRemoval
 }
 
-func Open(models agent.ModelConfig) (*Workspace, error) {
+// 在 prepareTools 绑定 CodeGraph 之前恢复沙箱，避免宿主机 LSP 使用上次会话的权限。
+func initSandbox() (string, error) {
 	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	prefs := Settings()
+	mode := tools.SandboxMode(prefs.Sandbox)
+	if mode != tools.SandboxDocker && mode != tools.SandboxOff {
+		mode = tools.SandboxNative
+	}
+	tools.SetSandboxMode(mode)
+	if mode == tools.SandboxDocker {
+		if err := tools.DockerAvailable(); err != nil {
+			return "", fmt.Errorf("Docker 沙箱不可用: %w", err)
+		}
+	}
+	tools.SetSandboxWorkspace(wd)
+	tools.SetSandboxDockerImage(prefs.SandboxDockerImage)
+	return wd, nil
+}
+
+func closeTools() {
+	tools.CloseLSP()
+	tools.StopSandboxContainer()
+	tools.SetMemorySession(nil)
+	tools.SetSkillLoader(nil)
+}
+
+func Open(models agent.ModelConfig) (*Workspace, error) {
+	wd, err := initSandbox()
 	if err != nil {
 		return nil, err
 	}
 	// 当前 workspace 的会话持久化。建/打开 ~/.axoncode/sessions/{sha1(wd)[:16]}/。
 	sess, err := session.New(wd)
 	if err != nil {
+		closeTools()
 		return nil, err
 	}
 	tools.SetMemorySession(sess)
@@ -50,19 +81,6 @@ func Open(models agent.ModelConfig) (*Workspace, error) {
 	// workflow:.axoncode/workflows/*.js(项目级覆盖全局),/workflow 命令加载执行。
 	wfProjectDirs, wfGlobalDirs := workflow.DefaultDirs(wd, home)
 	workflowLoader := workflow.New(wfProjectDirs, wfGlobalDirs)
-
-	// 沙箱:绑定 workspace(docker 挂载用)+ 恢复上次模式/镜像。docker 模式下首条命令惰性起容器;
-	// 若彼时 docker 不可用,EnsureDockerContainer 会给清晰错误,用户可 /sandbox native 切回。
-	tools.SetSandboxWorkspace(wd)
-	if mm := Settings(); mm.SandboxDockerImage != "" {
-		tools.SetSandboxDockerImage(mm.SandboxDockerImage)
-	}
-	switch Settings().Sandbox {
-	case string(tools.SandboxDocker):
-		tools.SetSandboxMode(tools.SandboxDocker)
-	case string(tools.SandboxOff):
-		tools.SetSandboxMode(tools.SandboxOff)
-	} // 其余(空 / native)走默认 native,无需设置
 
 	// MCP:后台连接 ~/.axoncode/mcp.json 里配置的 server,连上后把它们的工具注入给 LLM。
 	// 失败只记状态、不影响启动;没配置则什么都不做。
@@ -96,8 +114,7 @@ func Open(models agent.ModelConfig) (*Workspace, error) {
 
 func (w *Workspace) Close() {
 	w.Service.Close()
-	tools.CloseLSP()
-	tools.StopSandboxContainer()
+	closeTools()
 }
 
 func (w *Workspace) AddMCP(cfg mcp.ServerConfig) error {

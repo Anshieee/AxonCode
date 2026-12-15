@@ -22,6 +22,9 @@ var (
 	sbWorkspace atomic_string // 宿主 workspace 绝对路径(SetSandboxWorkspace 注入)
 	sbImage     atomic_string // 容器镜像(默认 ubuntu:24.04,/sandbox docker <image> 可换)
 	dockerMu    sync.Mutex    // 串行化容器生命周期操作
+	// 只回收本次会话创建或启动的容器，避免影响同一工作区的其他进程。
+	createdContainer string
+	startedContainer string
 )
 
 // atomic_string 是个极简的并发安全字符串(避免引入 atomic.Value 的类型断言样板)。
@@ -72,7 +75,7 @@ func sandboxContainerName() string {
 	return "axoncode-sbx-" + hex.EncodeToString(h[:])[:12]
 }
 
-// EnsureDockerContainer 保证容器在跑(没有则建、停了则启),返回容器名。串行化,避免并发重复建。
+// EnsureDockerContainer 保证容器在跑(没有则建、停了则启),返回容器 ID。串行化,避免并发重复建。
 func EnsureDockerContainer() (string, error) {
 	dockerMu.Lock()
 	defer dockerMu.Unlock()
@@ -83,18 +86,26 @@ func EnsureDockerContainer() (string, error) {
 	}
 	name := sandboxContainerName()
 
-	// 已在跑 → 直接用
-	if running, _ := containerRunning(name); running {
-		return name, nil
-	}
-	// 存在但停了 → 启动;否则新建
-	if exists, _ := containerExists(name); exists {
+	// 容器名只包含工作区信息，复用前还要核对镜像。按 ID 操作，避免误停同名新容器。
+	probe, done := context.WithTimeout(context.Background(), 5*time.Second)
+	info, err := exec.CommandContext(probe, "docker", "inspect", "--type", "container", "-f", "{{.Id}} {{.State.Running}} {{.Config.Image}}", name).Output()
+	done()
+	if err == nil {
+		fields := strings.Fields(string(info))
+		if len(fields) != 3 || fields[2] != SandboxDockerImage() {
+			return "", fmt.Errorf("无法确认 Docker 容器 %s 使用配置的镜像 %s", name, SandboxDockerImage())
+		}
+		id := fields[0]
+		if fields[1] == "true" {
+			return id, nil
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if out, err := exec.CommandContext(ctx, "docker", "start", name).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(ctx, "docker", "start", id).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("启动已有容器失败:%s", strings.TrimSpace(string(out)))
 		}
-		return name, nil
+		startedContainer = id
+		return id, nil
 	}
 
 	// 新建:挂载 workspace、保活(sleep infinity)、网络默认开(bridge)。首次拉镜像可能较慢。
@@ -108,38 +119,29 @@ func EnsureDockerContainer() (string, error) {
 		SandboxDockerImage(),
 		"sleep", "infinity",
 	}
-	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("创建容器失败(镜像 %s):%s", SandboxDockerImage(), strings.TrimSpace(string(out)))
-	}
-	return name, nil
-}
-
-func containerRunning(name string) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", name).Output()
+	out, err := exec.CommandContext(ctx, "docker", args...).Output()
 	if err != nil {
-		return false, err
+		if exit, ok := err.(*exec.ExitError); ok {
+			out = exit.Stderr
+		}
+		return "", fmt.Errorf("创建容器失败(镜像 %s): %w %s", SandboxDockerImage(), err, strings.TrimSpace(string(out)))
 	}
-	return strings.TrimSpace(string(out)) == "true", nil
+	createdContainer = strings.TrimSpace(string(out))
+	return createdContainer, nil
 }
 
-func containerExists(name string) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := exec.CommandContext(ctx, "docker", "inspect", name).Run()
-	return err == nil, err
-}
-
-// StopSandboxContainer 强删沙箱容器(axoncode 退出时调)。best-effort,失败静默。
+// StopSandboxContainer 删除本次创建的容器，已有容器只恢复为停止状态。
 func StopSandboxContainer() {
-	ws := sbWorkspace.Load()
-	if ws == "" {
-		return
-	}
+	dockerMu.Lock()
+	defer dockerMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = exec.CommandContext(ctx, "docker", "rm", "-f", sandboxContainerName()).Run()
+	if createdContainer != "" {
+		_ = exec.CommandContext(ctx, "docker", "rm", "-f", createdContainer).Run()
+	} else if startedContainer != "" {
+		_ = exec.CommandContext(ctx, "docker", "stop", startedContainer).Run()
+	}
+	createdContainer, startedContainer = "", ""
 }
 
 // containerWorkdir 把宿主 cwd 换算成容器内路径(挂载点下)。cwd 为空或不在 workspace 内 → /workspace。
@@ -192,9 +194,9 @@ func PullImage(ctx context.Context, image string) <-chan error {
 
 // dockerExecCmd 构造"在容器里跑命令"的 exec.Cmd:确保容器在跑,再 docker exec。
 func dockerExecCmd(command, cwd string) (*exec.Cmd, error) {
-	name, err := EnsureDockerContainer()
+	id, err := EnsureDockerContainer()
 	if err != nil {
 		return nil, err
 	}
-	return exec.Command("docker", "exec", "-w", containerWorkdir(cwd), name, "sh", "-c", command), nil
+	return exec.Command("docker", "exec", "-w", containerWorkdir(cwd), id, "sh", "-c", command), nil
 }

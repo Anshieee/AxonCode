@@ -7,22 +7,23 @@ import (
 
 	"axoncode/agent"
 	"axoncode/runner"
-	"axoncode/tools"
 )
 
 func Execute(ctx context.Context, cfg agent.ModelConfig, prompt string, write func(string)) error {
-	wd, _ := os.Getwd()
+	wd, err := initSandbox()
+	if err != nil {
+		return err
+	}
+	defer closeTools()
 	home, _ := os.UserHomeDir()
 
 	_, skillCatalog := prepareTools(wd, home, cfg)
-	defer tools.CloseLSP()
 	svc := New(runner.Request{Models: cfg, Mode: agent.AgentMode_Auto, Workspace: wd, SkillCatalog: skillCatalog}, false, false)
 	defer svc.Close()
 	sub := svc.Subscribe()
 	defer sub.Close()
 	in := Input{Text: prompt}
 	if strings.HasPrefix(prompt, "/goal ") {
-		var err error
 		in, err = ParseGoal(prompt)
 		if err != nil {
 			return err
