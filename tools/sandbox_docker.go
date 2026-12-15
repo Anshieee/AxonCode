@@ -13,7 +13,7 @@ import (
 )
 
 // Docker 沙箱后端:命令在常驻容器里跑(workspace 绑定挂载到 /workspace),真隔离。
-// 容器按 workspace 命名复用;首次用时拉镜像 + 起容器;axoncode 退出时删容器。
+// 容器按 workspace 和镜像命名复用，切换镜像不打断其他进程。
 // 跨三平台靠 docker CLI(mac/win 用 Docker Desktop,linux 原生)。
 
 const dockerMount = "/workspace" // 容器内挂载点
@@ -22,6 +22,9 @@ var (
 	sbWorkspace atomic_string // 宿主 workspace 绝对路径(SetSandboxWorkspace 注入)
 	sbImage     atomic_string // 容器镜像(默认 ubuntu:24.04,/sandbox docker <image> 可换)
 	dockerMu    sync.Mutex    // 串行化容器生命周期操作
+	// 只回收本次会话创建或启动的容器，避免影响同一工作区的其他进程。
+	createdContainers = make(map[string]bool)
+	startedContainers = make(map[string]bool)
 )
 
 // atomic_string 是个极简的并发安全字符串(避免引入 atomic.Value 的类型断言样板)。
@@ -50,7 +53,7 @@ func SandboxDockerImage() string {
 	return "ubuntu:24.04"
 }
 
-// SetSandboxDockerImage 设置容器镜像。换镜像意味着下次用容器要重建(由调用方决定时机)。
+// SetSandboxDockerImage 设置下次执行命令时使用的镜像。
 func SetSandboxDockerImage(image string) { sbImage.Store(strings.TrimSpace(image)) }
 
 // DockerAvailable 探测 docker 是否可用(已装且 daemon 在跑)。3s 超时,不挂死。
@@ -66,13 +69,12 @@ func DockerAvailable() error {
 	return nil
 }
 
-// sandboxContainerName 按 workspace 路径派生稳定容器名,便于复用。
-func sandboxContainerName() string {
-	h := sha1.Sum([]byte(sbWorkspace.Load()))
-	return "axoncode-sbx-" + hex.EncodeToString(h[:])[:12]
+func sandboxKey(value string) string {
+	h := sha1.Sum([]byte(value))
+	return hex.EncodeToString(h[:])[:12]
 }
 
-// EnsureDockerContainer 保证容器在跑(没有则建、停了则启),返回容器名。串行化,避免并发重复建。
+// EnsureDockerContainer 保证容器在跑(没有则建、停了则启),返回容器 ID。串行化,避免并发重复建。
 func EnsureDockerContainer() (string, error) {
 	dockerMu.Lock()
 	defer dockerMu.Unlock()
@@ -81,20 +83,36 @@ func EnsureDockerContainer() (string, error) {
 	if ws == "" {
 		return "", fmt.Errorf("workspace 未设置,无法挂载")
 	}
-	name := sandboxContainerName()
+	image := SandboxDockerImage()
+	workspace := sandboxKey(ws)
+	name := "axoncode-sbx-" + workspace + "-" + sandboxKey(image)
 
-	// 已在跑 → 直接用
-	if running, _ := containerRunning(name); running {
-		return name, nil
-	}
-	// 存在但停了 → 启动;否则新建
-	if exists, _ := containerExists(name); exists {
+	// 旧版只按工作区命名。保留旧容器，避免误删其他会话的资源。
+	const format = `{{.Id}} {{.State.Running}} {{.Config.Image}} {{index .Config.Labels "axoncode-sandbox"}} {{index .Config.Labels "axoncode-workspace"}}`
+	probe, done := context.WithTimeout(context.Background(), 5*time.Second)
+	info, err := exec.CommandContext(probe, "docker", "inspect", "--type", "container", "-f", format, name).Output()
+	done()
+	if err == nil {
+		fields := strings.Fields(string(info))
+		if len(fields) != 5 || fields[3] != "1" || fields[4] != workspace {
+			return "", fmt.Errorf("容器 %s 的 AxonCode 工作区标签不匹配，拒绝复用", name)
+		}
+		if fields[2] != image {
+			return "", fmt.Errorf("容器 %s 实际镜像为 %s，配置为 %s。确认没有会话使用该容器后，运行 docker rename %s %s-old 再重试", name, fields[2], image, fields[0], name)
+		}
+		id := fields[0]
+		if fields[1] == "true" {
+			return id, nil
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if out, err := exec.CommandContext(ctx, "docker", "start", name).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(ctx, "docker", "start", id).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("启动已有容器失败:%s", strings.TrimSpace(string(out)))
 		}
-		return name, nil
+		if !createdContainers[id] {
+			startedContainers[id] = true
+		}
+		return id, nil
 	}
 
 	// 新建:挂载 workspace、保活(sleep infinity)、网络默认开(bridge)。首次拉镜像可能较慢。
@@ -103,43 +121,42 @@ func EnsureDockerContainer() (string, error) {
 	args := []string{
 		"run", "-d", "--name", name,
 		"--label", "axoncode-sandbox=1",
+		"--label", "axoncode-workspace=" + workspace,
 		"-v", ws + ":" + dockerMount,
 		"-w", dockerMount,
-		SandboxDockerImage(),
+		image,
 		"sleep", "infinity",
 	}
-	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("创建容器失败(镜像 %s):%s", SandboxDockerImage(), strings.TrimSpace(string(out)))
-	}
-	return name, nil
-}
-
-func containerRunning(name string) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", name).Output()
+	out, err := exec.CommandContext(ctx, "docker", args...).Output()
 	if err != nil {
-		return false, err
+		if exit, ok := err.(*exec.ExitError); ok {
+			out = exit.Stderr
+		}
+		return "", fmt.Errorf("创建容器失败(镜像 %s): %w %s", image, err, strings.TrimSpace(string(out)))
 	}
-	return strings.TrimSpace(string(out)) == "true", nil
+	id := strings.TrimSpace(string(out))
+	createdContainers[id] = true
+	return id, nil
 }
 
-func containerExists(name string) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := exec.CommandContext(ctx, "docker", "inspect", name).Run()
-	return err == nil, err
-}
-
-// StopSandboxContainer 强删沙箱容器(axoncode 退出时调)。best-effort,失败静默。
+// StopSandboxContainer 删除本次创建的容器，已有容器只恢复为停止状态。
 func StopSandboxContainer() {
-	ws := sbWorkspace.Load()
-	if ws == "" {
-		return
+	dockerMu.Lock()
+	defer dockerMu.Unlock()
+	// 每个容器独立计时，避免单次超时跳过后续清理。
+	cleanup := func(args ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "docker", args...).Run()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_ = exec.CommandContext(ctx, "docker", "rm", "-f", sandboxContainerName()).Run()
+	for id := range createdContainers {
+		cleanup("rm", "-f", id)
+	}
+	for id := range startedContainers {
+		cleanup("stop", id)
+	}
+	clear(createdContainers)
+	clear(startedContainers)
 }
 
 // containerWorkdir 把宿主 cwd 换算成容器内路径(挂载点下)。cwd 为空或不在 workspace 内 → /workspace。
@@ -192,9 +209,9 @@ func PullImage(ctx context.Context, image string) <-chan error {
 
 // dockerExecCmd 构造"在容器里跑命令"的 exec.Cmd:确保容器在跑,再 docker exec。
 func dockerExecCmd(command, cwd string) (*exec.Cmd, error) {
-	name, err := EnsureDockerContainer()
+	id, err := EnsureDockerContainer()
 	if err != nil {
 		return nil, err
 	}
-	return exec.Command("docker", "exec", "-w", containerWorkdir(cwd), name, "sh", "-c", command), nil
+	return exec.Command("docker", "exec", "-w", containerWorkdir(cwd), id, "sh", "-c", command), nil
 }

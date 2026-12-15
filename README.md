@@ -106,6 +106,8 @@ Windows PowerShell 中可使用 `cd C:\path\to\your\project`；如果尚未加�
 
 通过 `/sandbox` 选择 `native`、`docker` 或 `off`。默认的 native 沙箱根据操作系统使用可用的隔离机制；不具备相应机制的平台会退回软策略。Docker 模式可通过 `/sandbox docker <镜像>` 指定镜像。
 
+Docker 沙箱按工作区和镜像复用容器。升级后，AxonCode 会保留旧版的 `axoncode-sbx-<工作区哈希>` 容器，以免中断仍在运行的会话。可用 `docker ps -a --filter label=axoncode-sandbox=1` 查看沙箱容器。新版容器名末尾多一段镜像哈希。确认旧容器已无会话使用且不需要保留容器内的数据后，可按容器 ID 依次运行 `docker stop <ID>` 和 `docker rm <ID>`。
+
 ### 在浏览器中使用
 
 先在交互界面完成模型配置，然后在项目目录运行：
