@@ -2,11 +2,14 @@ package lsp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -15,6 +18,40 @@ func direct(root, exe string, args ...string) *exec.Cmd {
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = root
 	return cmd
+}
+
+func TestLSPStartupTimeout(t *testing.T) {
+	if os.Getenv("AXON_TEST_HUNG_LSP") == "1" {
+		// Drain stdin but never reply to initialize.
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
+	root := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AXONCODE_LSP_GOPLS", exe)
+	if err := os.WriteFile(filepath.Join(root, "use.go"), []byte("package demo"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var starts atomic.Int32
+	m := New(root, func(root, exe string, args ...string) *exec.Cmd {
+		starts.Add(1)
+		cmd := direct(root, exe, "-test.run=^TestLSPStartupTimeout$")
+		cmd.Env = append(cmd.Environ(), "AXON_TEST_HUNG_LSP=1")
+		return cmd
+	})
+	defer m.Close()
+	m.startupTimeout = func(string) time.Duration { return 250 * time.Millisecond }
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for range 2 {
+		_, err := m.Query(ctx, Query{Op: "diagnostics", Path: "use.go"})
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || starts.Load() != 1 {
+			t.Fatal(err, ctx.Err(), starts.Load())
+		}
+	}
 }
 
 func TestGopls(t *testing.T) {
@@ -64,7 +101,7 @@ func TestGopls(t *testing.T) {
 	if hits := query(diag); len(hits) != 0 {
 		t.Fatal(hits)
 	}
-	if len(m.clients) != 1 {
+	if len(m.workers) != 1 {
 		t.Fatal("client not reused")
 	}
 	m.Close()
@@ -131,9 +168,8 @@ func TestBoundaries(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 	defer cancel()
-	m.busy <- struct{}{}
+	m.workers["gopls"] = make(chan request)
 	_, err := m.Query(ctx, Query{Path: "a.go", Op: "diagnostics"})
-	<-m.busy
 	if err != context.DeadlineExceeded {
 		t.Fatal(err)
 	}

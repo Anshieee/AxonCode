@@ -155,6 +155,9 @@ func EditDiagnostics(ctx context.Context, path string) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	hits, err := queryLSP(ctx, lsp.Query{Op: "diagnostics", Path: path, ActiveOnly: os.Getenv("AXONCODE_LSP") != "on"})
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, lsp.ErrPending) {
+		return "\nLSP: " + lsp.ErrPending.Error()
+	}
 	if err != nil {
 		return ""
 	}
