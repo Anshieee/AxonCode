@@ -149,3 +149,17 @@ func TestGraphToLSP(t *testing.T) {
 		t.Fatal(msg)
 	}
 }
+
+func TestProjectInventoryStatus(t *testing.T) {
+	t.Setenv("AXONCODE_LSP", "auto")
+	root := t.TempDir()
+	defer CloseLSP()
+	setLSPRoot(root)
+	if res := lspProjects(t.Context(), "", 10); !res.Success {
+		t.Fatal(res)
+	}
+	setLSPRoot(filepath.Join(root, "missing"))
+	if res := lspProjects(t.Context(), "", 10); res.Success || res.Output == "" {
+		t.Fatal(res)
+	}
+}

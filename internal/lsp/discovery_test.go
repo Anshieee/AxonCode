@@ -49,6 +49,10 @@ func TestPortableServer(t *testing.T) {
 			var req struct {
 				ID     json.RawMessage
 				Method string
+				Params struct {
+					RootURI          string
+					WorkspaceFolders []struct{ URI string }
+				}
 			}
 			if err := codec.ReadObject(in, &req); err != nil {
 				os.Exit(1)
@@ -56,6 +60,9 @@ func TestPortableServer(t *testing.T) {
 			var result any
 			switch req.Method {
 			case "initialize":
+				if want := os.Getenv("AXONCODE_TEST_ROOT_URI"); want != "" && (req.Params.RootURI != want || len(req.Params.WorkspaceFolders) != 1 || req.Params.WorkspaceFolders[0].URI != want) {
+					os.Exit(2)
+				}
 				result = object{"capabilities": object{"diagnosticProvider": object{}}}
 			case "textDocument/diagnostic":
 				result = object{"kind": "full", "items": []object{{"message": "fixture diagnostic", "severity": 1}}}

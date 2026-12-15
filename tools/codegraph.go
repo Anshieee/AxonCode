@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+
 	"strings"
 	"sync/atomic"
 
@@ -48,7 +49,7 @@ const cgDefaultMax = 60
 
 // CodeGraph 是工具入口:基于符号图谱做代码导航。op 见 cgOps / 工具描述。
 //
-//	symbols def refs diagnostics outline imports | callers callees | implementers subtypes supertypes | impact | reindex
+//	projects symbols def refs diagnostics outline imports | callers callees | implementers subtypes supertypes | impact | reindex
 func CodeGraph(args map[string]any) ToolResult {
 	return codeGraphContext(context.Background(), args)
 }
@@ -73,6 +74,9 @@ func codeGraphContext(ctx context.Context, args map[string]any) ToolResult {
 		max = cgDefaultMax
 	}
 
+	if op == "projects" {
+		return lspProjects(ctx, path, max)
+	}
 	if op == "diagnostics" || ((op == "def" || op == "refs") && (path != "" || args["line"] != nil || args["column"] != nil)) {
 		return semanticQuery(ctx, op, path, name, args, max)
 	}

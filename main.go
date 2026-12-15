@@ -40,6 +40,9 @@ func main() {
 			os.Exit(2)
 		}
 		lsp.Doctor(os.Stdout)
+		if root, err := os.Getwd(); err == nil {
+			fmt.Fprint(os.Stdout, lsp.Detect(root))
+		}
 		return
 	}
 	// 隐藏子命令:代码图谱构建子进程(由 codegraph.buildViaSubprocess re-exec 自身触发)。
