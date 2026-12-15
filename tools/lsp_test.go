@@ -40,6 +40,9 @@ func graphFixture(t *testing.T) string {
 }
 
 func TestLSPDiagnosticsServers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires external language servers; run without -short")
+	}
 	for _, tc := range []struct{ exe, file, bad, good string }{
 		{"csharp-ls", "Demo.cs", "class Demo { int x = ; }\n", "class Demo { int x = 1; }\n"},
 		{"jdtls", "Demo.java", "class Demo { int x = ; }\n", "class Demo { int x = 1; }\n"},
@@ -127,6 +130,9 @@ func TestMissingLSP(t *testing.T) {
 }
 
 func TestGraphToLSP(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a real gopls process; run without -short")
+	}
 	if _, err := lsp.Resolve("gopls"); err != nil {
 		t.Skip("gopls not installed")
 	}

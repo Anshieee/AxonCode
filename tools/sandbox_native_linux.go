@@ -32,8 +32,8 @@ import (
 const (
 	sbxTrampolineEnv = "AXONCODE_SBX_LANDLOCK" // =1 标记本进程是 Landlock 跳板
 	sbxWritableEnv   = "AXONCODE_SBX_WRITABLE" // 可写根列表(PathListSeparator 分隔)
-	sbxCmdEnv        = "AXONCODE_SBX_CMD"       // 要执行的 shell 命令
-	sbxCwdEnv        = "AXONCODE_SBX_CWD"       // 工作目录
+	sbxCmdEnv        = "AXONCODE_SBX_CMD"      // 要执行的 shell 命令
+	sbxCwdEnv        = "AXONCODE_SBX_CWD"      // 工作目录
 )
 
 var (

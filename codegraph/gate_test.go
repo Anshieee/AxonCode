@@ -14,7 +14,7 @@ func TestClassifyRootForbidden(t *testing.T) {
 	}
 	cases := []string{
 		string(filepath.Separator), // 文件系统根
-		home,                        // home 本身
+		home,                       // home 本身
 		filepath.Dir(home),         // home 的上级(如 /Users、/home)
 	}
 	for _, root := range cases {

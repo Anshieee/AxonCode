@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"os"
 	"strings"
 	"testing"
 
@@ -242,21 +241,13 @@ func TestDynamicInputPositionFlow(t *testing.T) {
 // 启动时也不会把旧聊天记录或重复模式提示倾倒在顶部，同时保留旧会话可在 /sessions 恢复。
 func TestCleanStartupNoHistoryOrModeSpam(t *testing.T) {
 	home := t.TempDir()
-	ws := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(ws); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	t.Chdir(t.TempDir())
 
 	// 预先写入旧会话 history.gob 与 3 条历史残留的 "当前模式: auto, 模型: pro" jsonl
-	sess, err := session.New(ws)
+	// 和 app.Open 一样按当前目录定位，避免 macOS 上 /var 和 /private/var 产生两个会话 ID。
+	sess, err := session.New(".")
 	if err != nil {
 		t.Fatalf("session.New: %v", err)
 	}
@@ -280,6 +271,9 @@ func TestCleanStartupNoHistoryOrModeSpam(t *testing.T) {
 		t.Fatal(openErr)
 	}
 	defer runtime.Close()
+	if runtime.Session.SessionID() != sess.SessionID() {
+		t.Fatalf("startup opened %q, seeded %q", runtime.Session.RootDir(), sess.RootDir())
+	}
 	m := initialModel(models, false, "0.4.2", runtime, "")
 	wm, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
 	m = wm.(model)

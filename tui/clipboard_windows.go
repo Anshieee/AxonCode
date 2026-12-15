@@ -31,6 +31,7 @@ var (
 	procGlobalLock   = kernel32.NewProc("GlobalLock")
 	procGlobalUnlock = kernel32.NewProc("GlobalUnlock")
 	procGlobalSize   = kernel32.NewProc("GlobalSize")
+	procMoveMemory   = kernel32.NewProc("RtlMoveMemory")
 )
 
 // readClipboardImage 通过 user32 syscall 拉取 CF_DIB,本地拼成 BMP 再解码为 PNG。
@@ -76,12 +77,9 @@ func readClipboardImage() ([]byte, error) {
 	}
 	defer procGlobalUnlock.Call(h)
 
-	// GlobalLock 返回的指针指向内核管理的全局内存,Go GC 不会移动它,
-	// 解锁(GlobalUnlock,见 defer)之前是稳定的。这里的 uintptr→unsafe.Pointer
-	// 转换会被 go vet 的 unsafeptr 检查告警,这是 Win32 API 调用的已知误报,
-	// 在 defer GlobalUnlock 释放前就 copy 出来到 Go 堆,之后不再持有原指针。
+	// 让 Win32 在 GlobalUnlock 前复制数据，避免将外部地址转成 Go 指针。
 	dib := make([]byte, size)
-	copy(dib, unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(size)))
+	procMoveMemory.Call(uintptr(unsafe.Pointer(&dib[0])), ptr, size)
 
 	return dibToPNG(dib)
 }

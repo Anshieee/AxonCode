@@ -83,6 +83,9 @@ func allCorpus() []struct{ msg, want, lang string } {
 // requireModel 加载真实模型;没下好就 skip。
 func requireModel(t *testing.T) {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("requires a local semantic model and ONNX Runtime; run without -short")
+	}
 	dir, err := AssetDir()
 	if err != nil {
 		t.Skip(err)
@@ -179,6 +182,9 @@ func TestE2E_Effectiveness(t *testing.T) {
 //	② 就绪之前不做入口路由 —— 起手一律 flash,靠模型自己 SwitchModel 兜底
 //	③ 就绪之后自动接上语义判定
 func TestE2E_NonBlockingAndAutoSwitch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("may download model assets and ONNX Runtime; run without -short")
+	}
 	dir, err := AssetDir()
 	if err != nil {
 		t.Skip(err)
@@ -246,6 +252,9 @@ func TestE2E_NonBlockingAndAutoSwitch(t *testing.T) {
 // TestE2E_AssetLayout 资产落在程序真正会读的位置,且 ORT 库路径没指错。
 // (指错目录是这类功能最常见的翻车点:库明明下好了却报找不到。)
 func TestE2E_AssetLayout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("checks local semantic model and runtime files; run without -short")
+	}
 	dir, err := AssetDir()
 	if err != nil {
 		t.Skip(err)

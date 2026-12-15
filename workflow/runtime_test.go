@@ -306,7 +306,7 @@ func TestAgentCall_HasSchema(t *testing.T) {
 		want bool
 	}{
 		{``, false},
-		{`null`, false},   // prelude 没传 schema 时发的就是 null
+		{`null`, false}, // prelude 没传 schema 时发的就是 null
 		{` null `, false},
 		{`{}`, true},
 		{`{"type":"object"}`, true},

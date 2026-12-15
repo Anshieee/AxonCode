@@ -10,6 +10,7 @@ import (
 // 直接用 MouseWheelMsg 且 Y 落在输入区(vpH 以下)驱动:
 //   - 滚轮下(MouseWheelDown) → 光标下移(下移到末行后由 textarea 钳住)
 //   - 滚轮上(MouseWheelUp)   → 光标上移
+//
 // 同时历史区视口不应被滚动(YOffset 不变)。
 func TestInputWheelScrollsCursor(t *testing.T) {
 	m := initModel()
