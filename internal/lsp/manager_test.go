@@ -18,6 +18,9 @@ func direct(root, exe string, args ...string) *exec.Cmd {
 }
 
 func TestGopls(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires a real gopls process; run without -short")
+	}
 	if _, err := Resolve("gopls"); err != nil {
 		t.Skip("gopls not installed")
 	}
