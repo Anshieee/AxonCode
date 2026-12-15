@@ -2,11 +2,13 @@ package lsp
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func fixture(t *testing.T, root string, files ...string) {
@@ -107,5 +109,127 @@ func TestSubprojectClients(t *testing.T) {
 	}
 	if len(launched) != 2 || launched[0] != filepath.Join(root, "one") || launched[1] != filepath.Join(root, "two") {
 		t.Fatal(launched)
+	}
+}
+
+func TestProjectCancellation(t *testing.T) {
+	m := New(t.TempDir(), direct)
+	defer m.Close()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, ctx := range []context.Context{canceled, expired} {
+		_, err := m.Query(ctx, Query{Path: "missing.cs", Op: "diagnostics"})
+		if !errors.Is(err, ctx.Err()) || errors.Is(err, ErrInput) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCSharpAncestorBudget(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "app/src/a.cs", "app/a.csproj", "app/b.csproj")
+	remaining := 2
+	for _, dir := range []string{"app/src", "app"} {
+		f, err := os.Open(filepath.Join(root, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = csharpMarkers(t.Context(), f, &remaining)
+		f.Close()
+		if dir == "app/src" && (err != nil || remaining != 1) {
+			t.Fatal(err, remaining)
+		}
+		if dir == "app" && (err == nil || !strings.Contains(err.Error(), "预算")) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestProjectSymlinks(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "go.mod", "examples/a.go")
+	for _, pair := range [][2]string{{"examples", "linked"}, {"examples/a.go", "linked.go"}} {
+		if err := os.Symlink(filepath.Join(root, pair[0]), filepath.Join(root, pair[1])); err != nil {
+			t.Skip(err)
+		}
+	}
+	if inv := scan(t.Context(), root, 100); inv.Failed() || inv.partial || len(inv.projects) != 0 {
+		t.Fatal(inv)
+	}
+	for _, path := range []string{"linked/a.go", "linked.go"} {
+		if _, err := Explain(t.Context(), root, path); err == nil {
+			t.Fatal(path)
+		}
+	}
+}
+
+func TestProjectAccessErrors(t *testing.T) {
+	root := t.TempDir()
+	if inv := Detect(filepath.Join(root, "missing")); !inv.Failed() || inv.partial {
+		t.Fatal(inv)
+	}
+	dir := filepath.Join(root, "private")
+	if err := os.Mkdir(dir, 0000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	if _, err := os.ReadDir(dir); !errors.Is(err, os.ErrPermission) {
+		t.Skip("directory permissions not enforced")
+	}
+	if inv := scan(t.Context(), root, 100); inv.Failed() || !inv.partial {
+		t.Fatal(inv)
+	}
+}
+
+// A canceled edit may leave one project initializing. Another project using
+// the same binary must still be able to complete a diagnostic request.
+func TestIndependentProjectStartup(t *testing.T) {
+	root := t.TempDir()
+	fixture(t, root, "one/go.mod", "one/a.go", "two/go.mod", "two/b.go")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AXONCODE_LSP_GOPLS", exe)
+	started, release := make(chan struct{}), make(chan struct{})
+	m := New(root, func(dir, path string, args ...string) *exec.Cmd {
+		if dir == filepath.Join(root, "one") {
+			close(started)
+			<-release
+		}
+		cmd := exec.Command(path, "-test.run=^TestPortableServer$")
+		cmd.Dir = dir
+		cmd.Env = append(cmd.Environ(), "AXONCODE_TEST_STDIO=1", "AXONCODE_TEST_ROOT_URI="+fileURI(dir))
+		return cmd
+	})
+	defer m.Close()
+	defer close(release)
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	edit, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := m.Query(edit, Query{Path: "one/a.go", Op: "diagnostics"}); done <- err }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("launch failed: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	hits, err := m.Query(ctx, Query{Path: "two/b.go", Op: "diagnostics"})
+	if err != nil || len(hits) != 1 || filepath.ToSlash(hits[0].Path) != "two/b.go" {
+		t.Fatal(hits, err)
 	}
 }

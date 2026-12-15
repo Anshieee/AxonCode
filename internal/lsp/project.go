@@ -13,6 +13,8 @@ import (
 	"axoncode/codegraph"
 )
 
+const scanEntryLimit = 4096
+
 type projectKey struct{ server, dir string }
 type project struct {
 	projectKey
@@ -55,6 +57,9 @@ func openWorkspace(root string) (*os.Root, error) {
 // Explicit queries recheck ancestors, independent of the startup budget and
 // any changes to project files. Never follow a directory link into another project.
 func projectForFile(ctx context.Context, root, path, server string) (project, error) {
+	if err := ctx.Err(); err != nil {
+		return project{}, err
+	}
 	if !filepath.IsLocal(path) {
 		return project{}, fmt.Errorf("只允许工作区内的文件")
 	}
@@ -66,6 +71,9 @@ func projectForFile(ctx context.Context, root, path, server string) (project, er
 	path = filepath.Clean(path)
 	prefix := "."
 	for _, name := range strings.Split(path, string(filepath.Separator)) {
+		if err := ctx.Err(); err != nil {
+			return project{}, err
+		}
 		prefix = filepath.Join(prefix, name)
 		info, err := r.Lstat(prefix)
 		if err != nil {
@@ -79,6 +87,7 @@ func projectForFile(ctx context.Context, root, path, server string) (project, er
 		}
 	}
 	p := project{projectKey: projectKey{server, filepath.Dir(path)}, source: path}
+	remaining := scanEntryLimit
 	for dir := p.dir; ; dir = filepath.Dir(dir) {
 		if err := ctx.Err(); err != nil {
 			return project{}, err
@@ -97,7 +106,7 @@ func projectForFile(ctx context.Context, root, path, server string) (project, er
 			if err != nil {
 				return project{}, err
 			}
-			names, err := csharpMarkers(ctx, f)
+			names, err := csharpMarkers(ctx, f, &remaining)
 			f.Close()
 			if err != nil {
 				return project{}, err
@@ -114,13 +123,19 @@ func projectForFile(ctx context.Context, root, path, server string) (project, er
 	}
 }
 
-func csharpMarkers(ctx context.Context, f *os.File) ([]string, error) {
+func csharpMarkers(ctx context.Context, f *os.File, remaining *int) ([]string, error) {
 	var names []string
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		entries, err := f.ReadDir(64)
+		// Share one budget across ancestors. Probe one extra entry to distinguish
+		// exact EOF from truncation. Never guess a parent from incomplete evidence.
+		entries, err := f.ReadDir(min(64, *remaining+1))
+		if len(entries) > *remaining {
+			return nil, fmt.Errorf("C# 项目标记扫描超出目录项预算，请在更具体的项目目录打开工作区")
+		}
+		*remaining -= len(entries)
 		for _, e := range entries {
 			if e.Type().IsRegular() && matchesMarker("csharp-ls", e.Name()) {
 				names = append(names, e.Name())
@@ -156,7 +171,7 @@ type Inventory struct {
 func Detect(root string) Inventory {
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
 	defer cancel()
-	return scan(ctx, root, 4096)
+	return scan(ctx, root, scanEntryLimit)
 }
 
 func scan(ctx context.Context, root string, budget int) Inventory {
@@ -178,6 +193,9 @@ func scan(ctx context.Context, root string, budget int) Inventory {
 		}
 		f, err := r.Open(dir)
 		if err != nil {
+			if dir == "." {
+				return Inventory{reason: err.Error()}
+			}
 			result.partial = true
 			continue
 		}
@@ -210,6 +228,10 @@ func scan(ctx context.Context, root string, budget int) Inventory {
 			}
 			if err != nil {
 				if err != io.EOF {
+					if dir == "." {
+						f.Close()
+						return Inventory{reason: err.Error()}
+					}
 					result.partial = true
 				}
 				break
@@ -250,6 +272,9 @@ func scan(ctx context.Context, root string, budget int) Inventory {
 	})
 	return result
 }
+
+// Failed distinguishes an inaccessible workspace from an empty or partial scan.
+func (i Inventory) Failed() bool { return i.reason != "" }
 
 func (i Inventory) String() string { return i.Report(len(i.projects)) }
 

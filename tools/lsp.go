@@ -186,7 +186,7 @@ func lspProjects(ctx context.Context, path string, max int) ToolResult {
 		return ToolResult{Output: "LSP 未启用"}
 	}
 	if path == "" {
-		return ToolResult{Success: true, Output: inventory.Report(max)}
+		return ToolResult{Success: !inventory.Failed(), Output: inventory.Report(max)}
 	}
 	result, err := lsp.Explain(ctx, root, path)
 	if err != nil {
