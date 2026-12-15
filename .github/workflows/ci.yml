@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      lint:
+        description: Run additional golangci-lint checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      suite: ${{ steps.plan.outputs.suite }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select checks
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash scripts/ci-scope.sh >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: scope
+    if: needs.scope.outputs.suite == 'full'
+    uses: ./.github/workflows/verify.yml
+
+  lint:
+    if: github.event_name == 'workflow_dispatch' && inputs.lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
+        with:
+          version: v2.5.0
+          args: --timeout=5m
+
+  race:
+    name: Race (Linux)
+    needs: scope
+    if: needs.scope.outputs.suite == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Race detector
+        shell: bash
+        env:
+          # Instrumented test helpers re-exec themselves under short deadlines.
+          GORACE: atexit_sleep_ms=0
+        run: go test -race -short -count=1 -timeout 10m ./... 2>&1 | tee race.log
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: race-failure
+          path: race.log
+          retention-days: 7
+
+  cross:
+    name: Cross-build (${{ matrix.target }})
+    needs: scope
+    if: needs.scope.outputs.suite == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux, windows, darwin]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Link release binaries (compile only)
+        env:
+          GOOS: ${{ matrix.target }}
+          CGO_ENABLED: '0'
+        shell: bash
+        run: |
+          for arch in amd64 arm64; do
+            GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/axoncode-$arch" .
+            echo "- Built $GOOS/$arch (CGO disabled)" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  result:
+    # A duplicate push must not satisfy the required PR check on the same SHA.
+    name: ${{ needs.scope.outputs.suite == 'pr' && 'Covered by PR' || 'CI result' }}
+    if: always()
+    needs: [scope, verify, race, cross, lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      PLAN: ${{ needs.scope.result }}
+      SUITE: ${{ needs.scope.outputs.suite }}
+      NATIVE: ${{ needs.verify.result }}
+      RACE: ${{ needs.race.result }}
+      CROSS: ${{ needs.cross.result }}
+      LINT: ${{ needs.lint.result }}
+      LINT_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.lint }}
+    steps:
+      - name: Check all required results
+        shell: bash
+        run: |
+          {
+            echo "### CI ($SUITE)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Scope | $PLAN |"
+            echo "| Native tests, vet and builds (Linux, Windows, macOS) | $NATIVE |"
+            echo "| Race (Linux) | $RACE |"
+            echo "| Cross-build (6 targets, compile only) | $CROSS |"
+            echo "| Optional golangci-lint | $LINT |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$PLAN" == success ]]
+          if [[ "$LINT_REQUESTED" == true ]]; then
+            [[ "$LINT" == success ]]
+          fi
+          case "$SUITE" in
+            full) [[ "$NATIVE/$RACE/$CROSS" == success/success/success ]] ;;
+            docs) echo "Documentation only" ;;
+            pr)   [[ "$GITHUB_EVENT_NAME" == push ]] && echo "Covered by an open PR" ;;
+            *)    exit 1 ;;
+          esac

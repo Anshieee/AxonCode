@@ -1,0 +1,89 @@
+name: Native verification
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Native (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting and dependencies
+        if: runner.os == 'Linux'
+        run: |
+          unformatted=$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            printf 'Run gofmt -w on:\n%s\n' "$unformatted"
+            exit 1
+          fi
+          go mod download
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+          bash scripts/test-ci-scope.sh
+      - name: Static analysis
+        run: go vet ./...
+      - name: Compile all packages and link frontend variants
+        run: |
+          go build ./...
+          go build -o "$RUNNER_TEMP/axoncode-full" .
+          go build -tags no_tui,no_web -o "$RUNNER_TEMP/axoncode-exec" .
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            go build -tags no_tui -o "$RUNNER_TEMP/axoncode-web" .
+            go build -tags no_web -o "$RUNNER_TEMP/axoncode-tui" .
+          fi
+      - name: Unit and offline regression tests
+        run: |
+          flags=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            flags+=(-coverprofile=coverage.out)
+          fi
+          go test -short -count=1 -timeout 5m "${flags[@]}" ./... 2>&1 | tee tests.log
+      - name: Test summary
+        if: always()
+        run: |
+          echo "### $RUNNER_OS native checks — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f tests.log ]]; then
+            awk '$1 == "ok" { ok++ } $1 == "FAIL" && NF > 1 { failed++ }
+                 END { printf "Packages passed: %d, failed: %d\n", ok, failed }' tests.log >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Coverage report
+        if: runner.os == 'Linux'
+        run: |
+          go tool cover -func=coverage.out > coverage.txt
+          go tool cover -html=coverage.out -o coverage.html
+          awk '$1 == "total:" { print "Statement coverage: " $NF }' coverage.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: success() && runner.os == 'Linux'
+        with:
+          name: coverage-linux
+          path: |
+            coverage.out
+            coverage.txt
+            coverage.html
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: tests-${{ runner.os }}-failure
+          path: tests.log
+          if-no-files-found: ignore
+          retention-days: 7

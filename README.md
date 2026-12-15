@@ -8,7 +8,7 @@
 
 [快速开始](#快速开始) · [使用指南](#使用指南) · [配置与扩展](#配置与扩展) · [开发](#开发) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-[![Go](https://img.shields.io/badge/Go-1.25.8%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/) [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+[![CI](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml) [![Go](https://img.shields.io/badge/Go-1.25.8%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/) [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
 </div>
 
@@ -211,6 +211,40 @@ OCR 使用 PaddleOCR 识别图片中的文字。首次使用时下载模型和�
 
 ## 开发
 
+### 提交前验证
+
+在仓库根目录运行以下命令。基础测试使用本地模拟服务，无需 API Key、IDE 或语言服务器。
+
+```bash
+gofmt -l .
+go mod verify
+go vet ./...
+go build ./...
+go test -short -count=1 -timeout 5m ./...
+```
+
+`gofmt -l` 应无输出。可用 `gofmt -w 文件名` 修正格式。Linux 上可进一步检查并发和覆盖率，竞态检测需要启用 CGO 并安装 C 编译器。
+
+```bash
+GORACE=atexit_sleep_ms=0 go test -race -short -count=1 -timeout 10m ./...
+go test -short -coverprofile=coverage.out ./...
+go tool cover -html=coverage.out
+```
+
+去掉 `-short` 可运行本机模型和真实 LSP 集成测试，可能下载模型。使用 `-v` 查看跳过原因。真实 API 测试需要单独启用，例如配置模型后设置 `AXON_LIVE_GOAL=1`，再执行 `go test -v ./app -run TestLiveGoal`，会消耗模型额度。
+
+### 持续集成
+
+[CI](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml) 在分支推送和 PR 创建、更新、重新打开时运行。同仓库已有 PR 的功能分支由 PR 检查覆盖。仅修改根目录 README、贡献指南、文档目录中的 Markdown 或 Issue 模板时只运行范围判断和汇总。内嵌 Skill 变更仍执行完整检查。手动运行可强制全量验证，并选跑 golangci-lint。
+
+| 检查 | 范围 |
+| --- | --- |
+| 原生测试与构建 | Linux、Windows、macOS 执行静态分析、基础测试、完整版本及纯 exec 构建。Linux 另测 `no_tui` 和 `no_web` |
+| Linux 专项 | 格式、依赖校验、竞态检测、覆盖率 |
+| 交叉编译 | 关闭 CGO，编译 Linux、Windows、macOS 的 amd64 和 arm64 产物，仅验证编译链接 |
+
+在 Actions 的 Summary 查看结果，Artifacts 保留 Linux 覆盖率报告和失败测试日志 7 天。首次运行后，管理员可在 GitHub 的 **Settings → Rules → Rulesets** 中为 `main` 启用 **Require status checks to pass**，选择 GitHub Actions 的 **CI result** 作为必需检查。该汇总检查也会在纯文档 PR 上返回结果。
+
 ### 发布版本
 
 在 [Actions → release](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/release.yml) 选择 **Run workflow**，测试通过后可下载 `axoncode-preview` 试用。手动运行不会创建 Release。
@@ -223,13 +257,7 @@ git tag -a v0.1.0 -m "AxonCode v0.1.0"
 git push origin v0.1.0
 ```
 
-推送标签会运行 Windows 和 Linux 测试。通过后 GoReleaser 自动发布六个压缩包及 `checksums.txt`。使用 `v0.1.0-rc.1` 这样的标签发布预览版，默认安装器只查询稳定版。需要指定版本时，在仓库根目录运行 `bash scripts/install.sh --version v0.1.0-rc.1` 或 `.\scripts\install.ps1 -Version v0.1.0-rc.1`。发布后在新终端执行 `axoncode --version` 核对版本号和提交。
-
-### 本地测试
-
-```bash
-go test ./...
-```
+推送标签会复用 CI 的 Linux、Windows 和 macOS 原生检查。通过后 GoReleaser 自动发布六个压缩包及 `checksums.txt`。使用 `v0.1.0-rc.1` 这样的标签发布预览版，默认安装器只查询稳定版。需要指定版本时，在仓库根目录运行 `bash scripts/install.sh --version v0.1.0-rc.1` 或 `.\scripts\install.ps1 -Version v0.1.0-rc.1`。发布后在新终端执行 `axoncode --version` 核对版本号和提交。
 
 默认构建包含终端和 Web 入口。可使用 `go build -tags no_tui .` 排除终端界面，或使用 `go build -tags no_web .` 排除 Web 界面。
 
