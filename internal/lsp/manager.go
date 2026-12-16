@@ -56,6 +56,8 @@ var ErrPending = errors.New("诊断准备中，请稍后重试")
 var errDisconnected = errors.New("语言服务器已断开，请稍后重试")
 
 type Query struct {
+	managed        bool // retry the verified installation if a PATH server failed
+	Automatic      bool // edit feedback must never prompt or install
 	Op, Path, Name string
 	ActiveOnly     bool // skip automatic checks until the server has been used
 	Line, Column   int  // 1-based, UTF-16. Column may be inferred from a unique name.
@@ -78,10 +80,12 @@ type Manager struct {
 	root           string
 	command        Command
 	startupTimeout func(string) time.Duration
+	fetch          func(context.Context, release, string) error
 	ctx            context.Context
 	cancel         context.CancelFunc
 	mu             sync.Mutex
 	workers        map[projectKey]*worker
+	installs       map[installKey]*installAttempt // protected by mu
 	pending        []*request
 	limit          int
 	idleTimeout    time.Duration
@@ -107,8 +111,9 @@ type response struct {
 func New(root string, command Command) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		root: root, command: command, startupTimeout: serverTimeout,
-		ctx: ctx, cancel: cancel, workers: make(map[projectKey]*worker),
+		root: root, command: command, fetch: fetchRelease,
+		startupTimeout: serverTimeout,
+		ctx:            ctx, cancel: cancel, workers: make(map[projectKey]*worker),
 		limit: serverLimit(), idleTimeout: idleTimeout(), retryDelay: 5 * time.Second,
 	}
 }
@@ -242,8 +247,22 @@ func (m *Manager) run(w *worker, s *serverState, r *request) ([]Item, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		s.client, err = m.launch(lang, filepath.Join(m.root, w.dir))
+		exe, resolveErr := Resolve(lang.server)
+		if q.managed && !explicit(lang.server) {
+			exe = registry[lang.server].managed()
+			if exe == "" {
+				resolveErr = errors.New("managed installation unavailable")
+			}
+		}
+		if resolveErr != nil {
+			err = fmt.Errorf("%s: %w (axoncode lsp doctor)", lang.server, resolveErr)
+		} else {
+			launchCtx, cancel := context.WithTimeout(m.ctx, m.startupTimeout(lang.server))
+			s.client, err = m.startServer(launchCtx, lang, filepath.Join(m.root, w.dir), exe)
+			cancel()
+		}
 		if err != nil {
+			err = &launchFailure{r.key, exe, err}
 			s.failed(err)
 			return nil, err
 		}
@@ -274,17 +293,11 @@ func (m *Manager) run(w *worker, s *serverState, r *request) ([]Item, error) {
 	return items, err
 }
 
-func (m *Manager) launch(lang language, root string) (*client, error) {
-	ctx, cancel := context.WithTimeout(m.ctx, m.startupTimeout(lang.server))
-	defer cancel()
+func (m *Manager) startServer(ctx context.Context, lang language, root, exe string) (*client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	exe, err := Resolve(lang.server)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w (axoncode lsp doctor)", lang.server, err)
-	}
-	args := lang.args
+	var err error
 	var dataDir string
 	if lang.server == "jdtls" {
 		// Eclipse locks its data directory. Do not share it with an IDE or another session.
@@ -292,7 +305,13 @@ func (m *Manager) launch(lang language, root string) (*client, error) {
 		if err != nil {
 			return nil, err
 		}
-		args = []string{"-data", dataDir}
+	}
+	exe, args, err := launchArgs(lang.server, exe, dataDir, lang.args)
+	if err != nil {
+		if dataDir != "" {
+			removeTempDir(dataDir)
+		}
+		return nil, err
 	}
 	cmd := m.command(root, exe, args...)
 	c, err := start(ctx, cmd, root, m.root, lang.server, m.KillTree)

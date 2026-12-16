@@ -39,6 +39,11 @@ func Resolve(server string) (string, error) {
 		if cmd != server {
 			return "", fmt.Errorf("not found at %s", cmd)
 		}
+		if r, ok := registry[server]; ok {
+			if path := r.managed(); path != "" {
+				return path, nil
+			}
+		}
 		return "", fmt.Errorf("not found on PATH")
 	}
 	return exe, nil

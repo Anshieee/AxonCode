@@ -172,13 +172,13 @@ Workflow 使用 JavaScript 编排，可放在 `.axoncode/workflows/`。通过 `/
 
 代码图谱提供符号定义、引用、调用方、被调用方、接口实现及影响范围等查询。除 Go 外，还支持 TypeScript、JavaScript、Python、Java、Rust、C、C++、C# 等语言。索引在后台构建，文件变更后按需更新。
 
-**可选的 LSP 语义查询**。AxonCode 的发行包不捆绑语言服务器，也不依赖任何编辑器。没有安装语言服务器时，内置代码图谱仍可独立运行。只需为自己使用的语言安装对应服务器。语言服务器可能运行项目的构建工具，请仅在可信项目中启用。Docker 模式禁用宿主机 LSP。
+**可选的 LSP 语义查询**。AxonCode 的发行包不捆绑语言服务器，也不依赖任何编辑器。没有安装语言服务器时，内置代码图谱仍可独立运行。支持的语言服务器可在首次查询时按需安装。语言服务器可能运行项目的构建工具，请仅在可信项目中启用。Docker 模式禁用宿主机 LSP。
 
 在仓库内运行 `axoncode lsp doctor` 可查看 LSP 项目候选、根目录、匹配标记和源文件。CodeGraph 的 `op=projects` 返回启动时的候选，加 `path` 可重新检查指定文件。识别只读，不启动服务、不下载、不执行项目脚本。
 
 启动扫描最多检查 4096 个目录项，每批检查 75 毫秒的总时间预算。扫描沿用图谱的危险根和忽略目录规则，并按完整目录名跳过常见样例目录（如 `examples`、`demo`，保留 `example-app`、`sample-service`）。只有标记和对应源文件同时存在才列为候选。实际查询从文件所在目录逐级向上查找最近的适用标记，最远到工作区根。例如嵌套的 `go.mod` 优先于外层 `go.work`，Java 文件只匹配 Maven 或 Gradle 标记。没有标记的单文件按所在目录匹配。启动扫描截断不影响指定文件查询。C# 按需查找项目标记时，各级目录共用 4096 项的独立预算，预算内找到标记即可确定最近项目根，超限且未命中时会提示无法确定项目根。
 
-运行 `axoncode lsp doctor` 查看每种语言对应的命令、发现路径和配置变量。检查无需 API Key，不启动服务，不验证运行时和项目依赖。默认查找 `PATH`。也可设置 `AXONCODE_LSP_<命令名>` 指定可执行文件的绝对路径（命令名转大写，连字符改为下划线）。例如 `AXONCODE_LSP_CSHARP_LS` 和 `AXONCODE_LSP_JDTLS`。显式路径无效时会报错。
+运行 `axoncode lsp doctor` 查看每种语言对应的命令、发现路径和配置变量。检查无需 API Key，不启动服务，不验证运行时和项目依赖。默认先查找 `PATH`，再查找 AxonCode 托管的激活版本。也可设置 `AXONCODE_LSP_<命令名>` 指定可执行文件的绝对路径（命令名转大写，连字符改为下划线）。例如 `AXONCODE_LSP_CSHARP_LS` 和 `AXONCODE_LSP_JDTLS`。显式路径无效时会报错。
 
 要验证某个服务能否启动，运行 `axoncode lsp doctor --probe rust-analyzer`，将参数替换为 doctor 列出的服务命令名。该命令只在独立临时目录启动指定服务，不扫描当前项目。Docker 模式或 `AXONCODE_LSP=off` 时禁止探测。`available` 仅表示 LSP 握手和正常退出成功，不保证项目能构建。超时为 20 秒（Java 和 C# 为 60 秒）。退出码 0 表示成功，1 表示探测失败或被禁用，2 表示参数或服务名无效。若提示 `missing-runtime`，请按建议补齐运行时或工具链组件。
 
@@ -195,7 +195,37 @@ Workflow 使用 JavaScript 编排，可放在 `.axoncode/workflows/`。通过 `/
 | HTML / HTM | `vscode-html-language-server` |
 | CSS / SCSS / Less | `vscode-css-language-server` |
 
-Java 的查找顺序为 `AXONCODE_LSP_JDTLS`、`JDTLS_HOME` 下的 `bin/jdtls`、`PATH`。请按 JDT LS 发行版要求配置 JDK（`JAVA_HOME`）。每个 Java 服务使用独立的临时索引。Java 和 C# 冷启动较慢，建议先显式查询 `diagnostics`。HTML 和样式文件使用 `vscode-langservers-extracted` 提供的服务器，直接按文件诊断或按行列查询，不依赖图谱索引。HTML 诊断主要针对内嵌样式和脚本。定义、引用等能力取决于各服务器。
+Java 的查找顺序为 `AXONCODE_LSP_JDTLS`、`JDTLS_HOME` 下的 `bin/jdtls`、`PATH`、托管版本。请按 JDT LS 发行版要求配置 JDK（`JAVA_HOME`）。每个 Java 服务使用独立的临时索引。Java 和 C# 冷启动较慢，建议先显式查询 `diagnostics`。HTML 和样式文件使用 `vscode-langservers-extracted` 提供的服务器，直接按文件诊断或按行列查询，不依赖图谱索引。HTML 诊断主要针对内嵌样式和脚本。定义、引用等能力取决于各服务器。
+
+**按需安装**。在交互式会话中，首次指定文件执行定义、引用或诊断查询时，AxonCode 会先尝试启动已有服务。找不到可用服务时，确认框会显示版本、来源、运行时和目标目录，默认跳过。安装后会在空项目中验证 LSP 握手，成功才激活并重试原查询。显式指定的路径出错时请修正配置，不会自动替换。打开项目、编辑后的自动诊断、`lsp doctor` 和 `--probe` 都不会触发安装。
+
+| 系统 | 架构 | [gopls v0.21.1](https://pkg.go.dev/golang.org/x/tools/gopls@v0.21.1) | [Eclipse JDT LS 1.54.0](https://download.eclipse.org/jdtls/milestones/1.54.0/) |
+| --- | --- | --- | --- |
+| Windows | amd64 | 按需安装 | 按需安装 |
+| Windows | arm64 | 按需安装 | 手动安装 |
+| Linux | amd64 | 按需安装 | 按需安装 |
+| Linux | arm64 | 按需安装 | 按需安装 |
+| macOS | amd64 | 按需安装 | 按需安装 |
+| macOS | arm64 | 按需安装 | 按需安装 |
+
+- gopls 需要 Go 1.25 或更高版本。使用本机 Go、模块代理和缓存，校验固定模块的 `h1` 摘要并启用 Go 校验和数据库，在项目外编译。JDT LS 需要 JDK 21 或更高版本，优先使用 `JAVA_HOME`，下载 Eclipse 归档并校验固定 SHA-256，直接由 Java 启动。缺少适配的发行包、校验信息或运行时，请按上文配置可执行文件。
+**实验性安装支持**。以下新增服务尚未完成真实安装验证。上表中的 Go、Java 仅在 Windows amd64 上验证过完整安装流程。表中列出安装器会尝试的平台，实际安装还取决于上游发行包、校验信息和本机环境。六个平台指上表中的系统与架构组合。
+
+| 语言 | 固定版本 | 运行时与安装来源 | 平台 |
+| --- | --- | --- | --- |
+| Python | pyright 1.1.405 | Node.js 20+、npm 9+ | 六个平台 |
+| TypeScript / JavaScript | typescript-language-server 4.3.4、typescript 5.8.3 | Node.js 20+、npm 9+ | 六个平台 |
+| HTML / CSS / SCSS / Less | vscode-langservers-extracted 4.10.0 | Node.js 20+、npm 9+ | 六个平台 |
+| Rust | rust-analyzer 2025-12-15 | Rust、Cargo，GitHub Releases | 六个平台，Linux 使用 GNU 发行包 |
+| C / C++ | clangd 21.1.8 | GitHub Releases | Windows 和 Linux amd64、macOS 双架构 |
+| C# | csharp-ls 0.16.0 | .NET SDK 8+、.NET 8 运行时，NuGet | 六个平台 |
+| PHP / PHTML | intelephense 1.14.4 | Node.js 20+、npm 9+ | 六个平台，需交互确认许可 |
+
+- npm 在独立目录生成锁文件，仅接受 npm 官方源及带 SHA-512 完整性信息的依赖。使用 `npm ci` 安装并禁用生命周期脚本。清单记录锁文件 SHA-256。HTML 和 CSS 分别按需安装，TypeScript 和 JavaScript 复用同一服务。
+- Rust 和 C/C++ 默认提供手动安装指引。当前未内置独立核实的发行包摘要。若已从可信渠道取得摘要，可将 `AXONCODE_LSP_RUST_ANALYZER_SHA256` 或 `AXONCODE_LSP_CLANGD_SHA256` 设为 `版本/发行包文件名=64位十六进制摘要`。请保留该配置供后续发现托管版本。仅接受对应平台、版本的预定义文件名，安装时不从 GitHub 查询摘要。
+- C# 验证 NuGet 包签名后从隔离的本地源安装。PHP 需要单独确认 Intelephense 许可，即使设置 `allow` 也不会在非交互模式安装。
+- `AXONCODE_LSP_INSTALL=ask` 为默认值。跳过或安装失败后，同一工作区会话不会重复询问或自动下载该版本。重新打开工作区可重试。非交互会话不等待确认，也不自动下载。仅在信任项目和安装来源时设置 `AXONCODE_LSP_INSTALL=allow` 预先授权，设置 `off` 禁止安装。Docker 模式和 `AXONCODE_LSP=off` 优先于授权。
+- 托管目录为 `~/.axoncode/lsp/<服务>/<系统>-<架构>/`。每个目录的 `manifest.json` 记录激活实例和版本历史，包括来源、摘要、运行时、入口和安装时间。并发安装通过文件锁串行化。失败时保留原激活记录，不修改系统 PATH、已有服务或项目文件。
 
 Agent 通过同一个 `CodeGraph` 工具查询。只给名称时沿用图谱；给出文件时可先由图谱定位唯一定义，再由 LSP 区分同名符号。也可以直接指定使用位置。
 

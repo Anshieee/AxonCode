@@ -85,6 +85,12 @@ func ProbeLSP(out io.Writer, server string, mode SandboxMode) int {
 	}, killProc)
 }
 
+type installPromptKey struct{}
+
+func WithLSPInstallPrompt(ctx context.Context, confirm lsp.ConfirmInstall) context.Context {
+	return context.WithValue(ctx, installPromptKey{}, confirm)
+}
+
 func queryLSP(ctx context.Context, q lsp.Query) ([]lsp.Item, error) {
 	semantic.Lock()
 	if semantic.root == "" || cgIndex == nil || cgIndex.Disabled() || CurrentSandboxMode() == SandboxDocker || os.Getenv("AXONCODE_LSP") == "off" {
@@ -102,7 +108,8 @@ func queryLSP(ctx context.Context, q lsp.Query) ([]lsp.Item, error) {
 	}
 	m := semantic.manager
 	semantic.Unlock()
-	return m.Query(ctx, q)
+	confirm, _ := ctx.Value(installPromptKey{}).(lsp.ConfirmInstall)
+	return m.QueryWithInstall(ctx, q, confirm)
 }
 
 func semanticQuery(ctx context.Context, op, path, name string, args map[string]any, limit int) ToolResult {
@@ -180,7 +187,7 @@ func formatLSP(op string, hits []lsp.Item, limit int) string {
 func EditDiagnostics(ctx context.Context, path string) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	hits, err := queryLSP(ctx, lsp.Query{Op: "diagnostics", Path: path, ActiveOnly: os.Getenv("AXONCODE_LSP") != "on"})
+	hits, err := queryLSP(ctx, lsp.Query{Op: "diagnostics", Path: path, Automatic: true, ActiveOnly: os.Getenv("AXONCODE_LSP") != "on"})
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, lsp.ErrPending) {
 		return "\nLSP: " + lsp.ErrPending.Error()
 	}

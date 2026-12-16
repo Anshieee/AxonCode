@@ -60,9 +60,9 @@ func probe(ctx context.Context, w io.Writer, server string, command Command, kil
 	if err != nil {
 		return fail("startup-failed", "check the temporary directory path")
 	}
-	args := lang.args
-	if server == "jdtls" {
-		args = []string{"-data", filepath.Join(root, ".data")}
+	exe, args, err := launchArgs(server, exe, filepath.Join(root, ".data"), lang.args)
+	if err != nil {
+		return fail("missing-runtime", "check JAVA_HOME and JDK installation")
 	}
 	cmd := command(root, exe, args...)
 	cmd.Dir = root

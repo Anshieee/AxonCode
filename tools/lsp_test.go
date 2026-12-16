@@ -1,8 +1,10 @@
 package tools
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -121,7 +123,39 @@ func TestGraphFallback(t *testing.T) {
 	}
 }
 
+func TestLSPInstallBoundaries(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AXONCODE_LSP_GOPLS", "")
+	t.Setenv("AXONCODE_LSP", "on")
+	t.Setenv("PATH", filepath.Join(runtime.GOROOT(), "bin"))
+	t.Setenv("AXONCODE_LSP_INSTALL", "ask")
+	prev := CurrentSandboxMode()
+	defer SetSandboxMode(prev)
+	SetSandboxMode(SandboxOff)
+	graphFixture(t)
+	count := 0
+	ctx := WithLSPInstallPrompt(t.Context(), func(context.Context, string) bool { count++; return false })
+	EditDiagnostics(ctx, "use.go")
+	args := map[string]any{"op": "diagnostics", "path": "use.go"}
+	SetSandboxMode(SandboxDocker)
+	codeGraphContext(ctx, args)
+	if count != 0 {
+		t.Fatal("automatic edits or Docker prompted")
+	}
+	SetSandboxMode(SandboxOff)
+	result := codeGraphContext(ctx, args)
+	if count != 1 || result.Success {
+		t.Fatal(count, result)
+	}
+}
+
 func TestMissingLSP(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AXONCODE_LSP_INSTALL", "off")
 	graphFixture(t)
 	t.Setenv("AXONCODE_LSP", "")
 	t.Setenv("AXONCODE_LSP_GOPLS", "")

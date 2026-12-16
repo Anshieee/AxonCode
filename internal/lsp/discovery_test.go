@@ -15,6 +15,9 @@ import (
 
 func cleanDiscovery(t *testing.T) {
 	t.Helper()
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("JDTLS_HOME", "")
 	for _, lang := range languages {
