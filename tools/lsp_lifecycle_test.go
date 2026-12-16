@@ -123,7 +123,12 @@ func TestLSPDelayedPublications(t *testing.T) {
 	}
 }
 
-func mockLSP(t *testing.T, mode string) (func(string), *atomic.Int32) {
+type mockStarts struct {
+	atomic.Int32
+	last atomic.Pointer[exec.Cmd]
+}
+
+func mockLSP(t *testing.T, mode string) (func(string), *mockStarts) {
 	root := graphFixture(t)
 	exe, err := os.Executable()
 	if err != nil {
@@ -131,10 +136,11 @@ func mockLSP(t *testing.T, mode string) (func(string), *atomic.Int32) {
 	}
 	t.Setenv("AXONCODE_LSP_GOPLS", exe)
 	t.Setenv("AXONCODE_LSP", "on")
-	var starts atomic.Int32
+	var starts mockStarts
 	semantic.manager = lsp.New(root, func(root, exe string, args ...string) *exec.Cmd {
 		starts.Add(1)
 		cmd := exec.Command(exe, "-test.run=^TestLSPHelper$")
+		starts.last.Store(cmd)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "AXON_TEST_LSP="+mode)
 		return cmd
@@ -193,6 +199,9 @@ func TestLSPRequestTimeoutAndCrash(t *testing.T) {
 		t.Fatal(msg)
 	}
 	edit("crash")
+	if report := lspProjects(t.Context(), "", 10); !strings.Contains(report.Output, "backoff queued=0 retry=") || starts.Load() != 1 {
+		t.Fatal(report)
+	}
 	if msg := edit("retry"); msg != "" || starts.Load() != 1 {
 		t.Fatal(msg, starts.Load())
 	}
@@ -210,5 +219,30 @@ func TestLSPSandboxStopsStartup(t *testing.T) {
 	SetSandboxMode(SandboxDocker)
 	if time.Since(before) > 3*time.Second || starts.Load() != 1 || semantic.manager != nil {
 		t.Fatal("startup survived sandbox switch")
+	}
+}
+
+func TestLSPRepeatedSandboxSwitch(t *testing.T) {
+	prev := CurrentSandboxMode()
+	defer SetSandboxMode(prev)
+	for range 3 {
+		SetSandboxMode(SandboxOff)
+		write, starts := mockLSP(t, "warm")
+		write("live")
+		if msg := EditDiagnostics(t.Context(), "use.go"); !strings.Contains(msg, "live") {
+			t.Fatal(msg)
+		}
+		manager := semantic.manager
+		if report := CodeGraph(map[string]any{"op": "projects"}); !strings.Contains(report.Output, "idle queued=0") || starts.Load() != 1 {
+			t.Fatal(report)
+		}
+		SetSandboxMode(SandboxDocker)
+		if len(manager.Status()) != 0 || semantic.manager != nil {
+			t.Fatal("server survived sandbox switch")
+		}
+		if cmd := starts.last.Load(); cmd == nil || cmd.ProcessState == nil {
+			t.Fatal("sandbox switch returned before reaping the server")
+		}
+		CloseLSP()
 	}
 }

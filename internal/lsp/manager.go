@@ -81,11 +81,18 @@ type Manager struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	mu             sync.Mutex
-	workers        map[projectKey]chan request
+	workers        map[projectKey]*worker
+	pending        []*request
+	limit          int
+	idleTimeout    time.Duration
+	retryDelay     time.Duration
+	KillTree       func(*exec.Cmd) error // optional process group cleanup, set before first query
 	wg             sync.WaitGroup
 }
 
 type request struct {
+	key   projectKey
+	dir   string
 	ctx   context.Context
 	lang  language
 	q     Query
@@ -101,13 +108,15 @@ func New(root string, command Command) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		root: root, command: command, startupTimeout: serverTimeout,
-		ctx: ctx, cancel: cancel, workers: make(map[projectKey]chan request),
+		ctx: ctx, cancel: cancel, workers: make(map[projectKey]*worker),
+		limit: serverLimit(), idleTimeout: idleTimeout(), retryDelay: 5 * time.Second,
 	}
 }
 
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.cancel()
+	m.pending = nil
 	m.mu.Unlock()
 	m.wg.Wait()
 }
@@ -172,29 +181,17 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 		m.mu.Unlock()
 		return nil, m.ctx.Err()
 	}
-	jobs := m.workers[key]
-	if jobs == nil {
-		if q.ActiveOnly {
-			m.mu.Unlock()
-			return nil, nil
-		}
-		jobs = make(chan request)
-		m.workers[key] = jobs
-		m.wg.Go(func() { m.serve(jobs, filepath.Join(m.root, project.dir)) })
-	}
+	r := &request{key: key, dir: project.dir, ctx: ctx, lang: lang, q: q, reply: make(chan response, 1)}
+	m.pending = append(m.pending, r)
+	m.schedule()
 	m.mu.Unlock()
-	r := request{ctx, lang, q, make(chan response, 1)}
-	select {
-	case jobs <- r:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-m.ctx.Done():
-		return nil, m.ctx.Err()
-	}
 	select {
 	case result := <-r.reply:
 		return result.items, result.err
 	case <-ctx.Done():
+		m.mu.Lock()
+		m.schedule() // discard canceled entries even if all servers are busy
+		m.mu.Unlock()
 		return nil, ctx.Err()
 	case <-m.ctx.Done():
 		return nil, m.ctx.Err()
@@ -202,9 +199,7 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 }
 
 type serverState struct {
-	root    string
 	client  *client
-	retryAt time.Time
 	failure error
 }
 
@@ -215,38 +210,19 @@ func (s *serverState) failed(err error) {
 		s.client = nil
 	}
 	s.failure = err
-	s.retryAt = time.Now().Add(5 * time.Second)
 }
 
-func (m *Manager) serve(jobs <-chan request, root string) {
-	s := serverState{root: root}
-	for {
-		var disconnected <-chan struct{}
-		if s.client != nil {
-			disconnected = s.client.conn.DisconnectNotify()
-		}
-		select {
-		case <-m.ctx.Done():
-			if s.client != nil {
-				s.client.close()
-			}
-			return
-		case <-disconnected:
-			s.failed(errDisconnected)
-		case r := <-jobs:
-			items, err := m.run(&s, r)
-			r.reply <- response{items, err}
-		}
-	}
-}
-
-func (m *Manager) run(s *serverState, r request) ([]Item, error) {
+func (m *Manager) run(w *worker, s *serverState, r *request) ([]Item, error) {
 	ctx, q, lang := r.ctx, r.q, r.lang
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if s.client != nil && s.client.disconnected() {
 		s.failed(errDisconnected)
+		if q.ActiveOnly {
+			return nil, nil
+		}
+		return nil, s.failure
 	}
 	if q.ActiveOnly && s.client == nil {
 		return nil, nil
@@ -263,14 +239,17 @@ func (m *Manager) run(s *serverState, r request) ([]Item, error) {
 		}
 	}
 	if s.client == nil {
-		if time.Now().Before(s.retryAt) {
-			return nil, s.failure
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		s.client, err = m.launch(lang, s.root)
+		s.client, err = m.launch(lang, filepath.Join(m.root, w.dir))
 		if err != nil {
 			s.failed(err)
 			return nil, err
 		}
+		m.mu.Lock()
+		w.phase = busy
+		m.mu.Unlock()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -316,7 +295,7 @@ func (m *Manager) launch(lang language, root string) (*client, error) {
 		args = []string{"-data", dataDir}
 	}
 	cmd := m.command(root, exe, args...)
-	c, err := start(ctx, cmd, root, m.root, lang.server)
+	c, err := start(ctx, cmd, root, m.root, lang.server, m.KillTree)
 	if err != nil {
 		if dataDir != "" {
 			removeTempDir(dataDir)

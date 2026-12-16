@@ -165,7 +165,7 @@ var Tools = []Tool{
 			"(注:继承/实现边覆盖 Go 及主流 OOP 语言,空结果会列出已覆盖范围、不代表无关系)" +
 			"\n- 改某符号会牵连哪些下游(影响面/blast radius,传递闭包)→ op=impact(可给 depth)" +
 			"\n- 谁引用/用到了某个名字 → op=refs" +
-			"\n- 查看启动时的 LSP 项目候选和理由 → projects，加 path 可重新匹配单个文件，不启动服务。\n- 精确区分同名符号 → def/refs 加 path+line+name(或 column)，LSP 不可用时给 name 可回退图谱。查编辑后的错误 → diagnostics+path。" +
+			"\n- 查看 LSP 项目候选、匹配理由和服务运行状态 → projects，加 path 可重新匹配单个文件，不启动服务。\n- 精确区分同名符号 → def/refs 加 path+line+name(或 column)，LSP 不可用时给 name 可回退图谱。查编辑后的错误 → diagnostics+path。" +
 			"\n- 按名字找符号、或列某类符号 → op=symbols(可加 kind 过滤)" +
 			"\n- 看一个文件有哪些符号 → op=outline;它 import 了什么 → op=imports(给 path)" +
 			"\n\n**何时不要**:搜的是注释/字符串/任意文本(用 Grep);非代码文件。" +

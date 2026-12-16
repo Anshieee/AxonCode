@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sourcegraph/jsonrpc2"
 )
@@ -45,17 +46,30 @@ func TestPortableServer(t *testing.T) {
 	if os.Getenv("AXONCODE_TEST_STDIO") == "1" {
 		codec := jsonrpc2.VSCodeObjectCodec{}
 		in := bufio.NewReader(os.Stdin)
+		var sequence int
 		for {
 			var req struct {
 				ID     json.RawMessage
 				Method string
 				Params struct {
+					TextDocument     struct{ URI string }
 					RootURI          string
 					WorkspaceFolders []struct{ URI string }
 				}
 			}
 			if err := codec.ReadObject(in, &req); err != nil {
 				os.Exit(1)
+			}
+			if req.Method == os.Getenv("AXONCODE_TEST_BLOCK_METHOD") && req.Method != "" {
+				if os.WriteFile("blocked", nil, 0600) != nil {
+					os.Exit(3)
+				}
+				for {
+					if _, err := os.Stat("release"); err == nil {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
 			}
 			var result any
 			switch req.Method {
@@ -64,6 +78,10 @@ func TestPortableServer(t *testing.T) {
 					os.Exit(2)
 				}
 				result = object{"capabilities": object{"diagnosticProvider": object{}}}
+			case "textDocument/definition":
+				// Return the order observed on the wire, independent of caller scheduling.
+				result = object{"uri": req.Params.TextDocument.URI, "range": object{"start": position{Line: sequence}}}
+				sequence++
 			case "textDocument/diagnostic":
 				result = object{"kind": "full", "items": []object{{"message": "fixture diagnostic", "severity": 1}}}
 			case "shutdown":

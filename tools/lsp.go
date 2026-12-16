@@ -94,8 +94,11 @@ func queryLSP(ctx context.Context, q lsp.Query) ([]lsp.Item, error) {
 	if semantic.manager == nil {
 		mode := CurrentSandboxMode()
 		semantic.manager = lsp.New(semantic.root, func(root, exe string, args ...string) *exec.Cmd {
-			return lspCommand(mode, root, exe, args...)
+			cmd := lspCommand(mode, root, exe, args...)
+			setPgid(cmd)
+			return cmd
 		})
+		semantic.manager.KillTree = killProc
 	}
 	m := semantic.manager
 	semantic.Unlock()
@@ -198,13 +201,28 @@ func EditDiagnostics(ctx context.Context, path string) string {
 
 func lspProjects(ctx context.Context, path string, max int) ToolResult {
 	semantic.Lock()
-	root, inventory := semantic.root, semantic.inventory
+	root, inventory, manager := semantic.root, semantic.inventory, semantic.manager
 	semantic.Unlock()
 	if root == "" || os.Getenv("AXONCODE_LSP") == "off" {
 		return ToolResult{Output: "LSP 未启用"}
 	}
 	if path == "" {
-		return ToolResult{Success: !inventory.Failed(), Output: inventory.Report(max)}
+		var out strings.Builder
+		out.WriteString(inventory.Report(max))
+		if manager != nil {
+			for i, s := range manager.Status() {
+				if i >= max {
+					fmt.Fprintln(&out, "另有运行状态，可增大 max 查看。")
+					break
+				}
+				fmt.Fprintf(&out, "LSP %s %q %s queued=%d", s.Server, s.Root, s.Phase, s.Queued)
+				if !s.RetryAt.IsZero() {
+					fmt.Fprintf(&out, " retry=%s", s.RetryAt.Format(time.RFC3339))
+				}
+				out.WriteByte('\n')
+			}
+		}
+		return ToolResult{Success: !inventory.Failed(), Output: out.String()}
 	}
 	result, err := lsp.Explain(ctx, root, path)
 	if err != nil {
