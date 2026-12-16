@@ -35,6 +35,7 @@ const (
 // Manager.mu protects admission and all worker metadata. Only serve touches
 // the client. A buffered mailbox holds exactly one reserved request.
 type worker struct {
+	dir       string // original workspace-relative spelling, independent of the folded key
 	jobs      chan *request
 	phase     string
 	idleSince time.Time
@@ -49,12 +50,26 @@ func (m *Manager) schedule() {
 		return
 	}
 	used, closing := 0, 0
-	for _, w := range m.workers {
+	now := time.Now()
+	for key, w := range m.workers {
+		// The deadline determines eligibility even if the cleanup goroutine is delayed.
+		if w.phase == backoff && !now.Before(w.retryAt) {
+			delete(m.workers, key)
+			continue
+		}
 		if w.phase != backoff {
 			used++
 		}
 		if w.phase == stopping {
 			closing++
+		}
+	}
+	// Prefer keeping servers needed later in this batch, but never let
+	// newer requests prevent the oldest waiting key from getting a slot.
+	wanted := make(map[projectKey]bool)
+	for _, r := range m.pending {
+		if r.ctx.Err() == nil {
+			wanted[r.key] = true
 		}
 	}
 	missing := make(map[projectKey]bool)
@@ -73,18 +88,18 @@ func (m *Manager) schedule() {
 		case w != nil && w.phase == backoff:
 			r.reply <- response{err: w.failure}
 		case w == nil && used < m.limit:
-			w = &worker{jobs: make(chan *request, 1), phase: starting}
+			w = &worker{dir: r.dir, jobs: make(chan *request, 1), phase: starting}
 			m.workers[r.key] = w
 			used++
 			w.jobs <- r
-			m.wg.Go(func() { m.serve(r.key, w, r.root) })
+			m.wg.Go(func() { m.serve(r.key, w) })
 		default:
 			waiting = append(waiting, r)
 			if w == nil && !missing[r.key] {
 				// Multiple waiters for one new key need only one slot. Count
 				// shutdowns already in flight before retiring another client.
 				missing[r.key] = true
-				if len(missing) > closing && m.evictOldestIdle() {
+				if len(missing) > closing && m.evictOldestIdle(wanted) {
 					closing++
 				}
 			}
@@ -94,11 +109,16 @@ func (m *Manager) schedule() {
 	m.pending = waiting
 }
 
-func (m *Manager) evictOldestIdle() bool {
+func (m *Manager) evictOldestIdle(wanted map[projectKey]bool) bool {
 	var oldest *worker
-	for _, candidate := range m.workers {
-		if candidate.phase == idle && (oldest == nil || candidate.idleSince.Before(oldest.idleSince)) {
-			oldest = candidate
+	var reserved bool
+	for key, candidate := range m.workers {
+		if candidate.phase != idle {
+			continue
+		}
+		needed := wanted[key]
+		if oldest == nil || (reserved && !needed) || (reserved == needed && candidate.idleSince.Before(oldest.idleSince)) {
+			oldest, reserved = candidate, needed
 		}
 	}
 	if oldest == nil {
@@ -109,11 +129,11 @@ func (m *Manager) evictOldestIdle() bool {
 	return true
 }
 
-func (m *Manager) serve(key projectKey, w *worker, root string) {
-	s := serverState{root: root}
+func (m *Manager) serve(key projectKey, w *worker) {
+	var s serverState
 	r := <-w.jobs
 	for r != nil {
-		items, err := m.run(&s, r)
+		items, err := m.run(w, &s, r)
 		if s.client == nil {
 			m.retire(key, w, s.failure)
 			r.reply <- response{items, err}
@@ -166,20 +186,25 @@ func (m *Manager) retire(key projectKey, w *worker, failure error) {
 		// Retain only the failure for this key. The process slot is free.
 		w.phase = backoff
 		w.failure = failure
-		w.retryAt = time.Now().Add(5 * time.Second)
-		m.wg.Go(func() {
-			select {
-			case <-time.After(time.Until(w.retryAt)):
-			case <-m.ctx.Done():
-			}
-			m.mu.Lock()
-			delete(m.workers, key)
-			m.mu.Unlock()
-		})
+		w.retryAt = time.Now().Add(m.retryDelay)
+		m.wg.Go(func() { m.clearBackoff(key, w) })
 	} else {
 		delete(m.workers, key)
 	}
 	m.schedule()
+}
+
+func (m *Manager) clearBackoff(key projectKey, w *worker) {
+	select {
+	case <-time.After(time.Until(w.retryAt)):
+	case <-m.ctx.Done():
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// A retry may already have replaced this worker.
+	if m.workers[key] == w {
+		delete(m.workers, key)
+	}
 }
 
 // ServerStatus is a snapshot. Reading it never starts or keeps a server alive.
@@ -193,13 +218,17 @@ func (m *Manager) Status() []ServerStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entries := make(map[projectKey]ServerStatus)
+	now := time.Now()
 	for k, w := range m.workers {
-		entries[k] = ServerStatus{Server: k.server, Root: k.dir, Phase: w.phase, RetryAt: w.retryAt}
+		if w.phase == backoff && !now.Before(w.retryAt) {
+			continue
+		}
+		entries[k] = ServerStatus{Server: k.server, Root: w.dir, Phase: w.phase, RetryAt: w.retryAt}
 	}
 	for _, r := range m.pending {
 		entry, ok := entries[r.key]
 		if !ok {
-			entry = ServerStatus{Server: r.key.server, Root: r.key.dir, Phase: "queued"}
+			entry = ServerStatus{Server: r.key.server, Root: r.dir, Phase: "queued"}
 		}
 		entry.Queued++
 		entries[r.key] = entry

@@ -85,13 +85,14 @@ type Manager struct {
 	pending        []*request
 	limit          int
 	idleTimeout    time.Duration
+	retryDelay     time.Duration
 	KillTree       func(*exec.Cmd) error // optional process group cleanup, set before first query
 	wg             sync.WaitGroup
 }
 
 type request struct {
 	key   projectKey
-	root  string
+	dir   string
 	ctx   context.Context
 	lang  language
 	q     Query
@@ -108,7 +109,7 @@ func New(root string, command Command) *Manager {
 	return &Manager{
 		root: root, command: command, startupTimeout: serverTimeout,
 		ctx: ctx, cancel: cancel, workers: make(map[projectKey]*worker),
-		limit: serverLimit(), idleTimeout: idleTimeout(),
+		limit: serverLimit(), idleTimeout: idleTimeout(), retryDelay: 5 * time.Second,
 	}
 }
 
@@ -180,7 +181,7 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 		m.mu.Unlock()
 		return nil, m.ctx.Err()
 	}
-	r := &request{key: key, root: filepath.Join(m.root, project.dir), ctx: ctx, lang: lang, q: q, reply: make(chan response, 1)}
+	r := &request{key: key, dir: project.dir, ctx: ctx, lang: lang, q: q, reply: make(chan response, 1)}
 	m.pending = append(m.pending, r)
 	m.schedule()
 	m.mu.Unlock()
@@ -198,7 +199,6 @@ func (m *Manager) Query(ctx context.Context, q Query) ([]Item, error) {
 }
 
 type serverState struct {
-	root    string
 	client  *client
 	failure error
 }
@@ -212,7 +212,7 @@ func (s *serverState) failed(err error) {
 	s.failure = err
 }
 
-func (m *Manager) run(s *serverState, r *request) ([]Item, error) {
+func (m *Manager) run(w *worker, s *serverState, r *request) ([]Item, error) {
 	ctx, q, lang := r.ctx, r.q, r.lang
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -242,13 +242,13 @@ func (m *Manager) run(s *serverState, r *request) ([]Item, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		s.client, err = m.launch(lang, s.root)
+		s.client, err = m.launch(lang, filepath.Join(m.root, w.dir))
 		if err != nil {
 			s.failed(err)
 			return nil, err
 		}
 		m.mu.Lock()
-		m.workers[r.key].phase = busy
+		w.phase = busy
 		m.mu.Unlock()
 	}
 	if err := ctx.Err(); err != nil {

@@ -123,7 +123,12 @@ func TestLSPDelayedPublications(t *testing.T) {
 	}
 }
 
-func mockLSP(t *testing.T, mode string) (func(string), *atomic.Int32) {
+type mockStarts struct {
+	atomic.Int32
+	last atomic.Pointer[exec.Cmd]
+}
+
+func mockLSP(t *testing.T, mode string) (func(string), *mockStarts) {
 	root := graphFixture(t)
 	exe, err := os.Executable()
 	if err != nil {
@@ -131,10 +136,11 @@ func mockLSP(t *testing.T, mode string) (func(string), *atomic.Int32) {
 	}
 	t.Setenv("AXONCODE_LSP_GOPLS", exe)
 	t.Setenv("AXONCODE_LSP", "on")
-	var starts atomic.Int32
+	var starts mockStarts
 	semantic.manager = lsp.New(root, func(root, exe string, args ...string) *exec.Cmd {
 		starts.Add(1)
 		cmd := exec.Command(exe, "-test.run=^TestLSPHelper$")
+		starts.last.Store(cmd)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(), "AXON_TEST_LSP="+mode)
 		return cmd
@@ -233,6 +239,9 @@ func TestLSPRepeatedSandboxSwitch(t *testing.T) {
 		SetSandboxMode(SandboxDocker)
 		if len(manager.Status()) != 0 || semantic.manager != nil {
 			t.Fatal("server survived sandbox switch")
+		}
+		if cmd := starts.last.Load(); cmd == nil || cmd.ProcessState == nil {
+			t.Fatal("sandbox switch returned before reaping the server")
 		}
 		CloseLSP()
 	}

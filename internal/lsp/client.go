@@ -233,10 +233,10 @@ func (c *client) close() {
 	}
 	_ = c.conn.Close()
 	_ = c.cmd.Wait()
-	if !timer.Stop() {
-		// Join an in-flight process tree kill before releasing the slot.
-		c.kill()
-	}
+	// Close the kill gate as soon as Wait returns. A no-op wins against
+	// a delayed callback, or waits for a kill already in progress.
+	c.killOnce.Do(func() {})
+	timer.Stop()
 	if c.dataDir != "" {
 		removeTempDir(c.dataDir)
 	}

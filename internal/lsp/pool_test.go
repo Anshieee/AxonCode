@@ -192,3 +192,148 @@ func TestPoolIdleCrashFreesSlot(t *testing.T) {
 		t.Fatal("backoff blocked independent root", err)
 	}
 }
+
+func TestPoolDocumentFIFO(t *testing.T) {
+	m, commands := poolFixture(t, "1", "1m", "initialize")
+	fixturePath := filepath.Join(m.root, "Example.java")
+	if err := os.WriteFile(fixturePath, []byte("class Example {}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	submit := func(ctx context.Context) <-chan response {
+		done := make(chan response, 1)
+		go func() {
+			items, err := m.Query(ctx, Query{Op: "def", Path: "Example.java", Line: 1, Column: 1})
+			done <- response{items, err}
+		}()
+		return done
+	}
+	first := submit(ctx)
+	waitPool(t, m, func() bool { _, err := os.Stat(filepath.Join(m.root, "blocked")); return err == nil })
+	replies := []<-chan response{first}
+	canceled, stop := context.WithCancel(ctx)
+	defer stop()
+	var skipped <-chan response
+	for i := 1; i <= 5; i++ {
+		if i == 2 {
+			skipped = submit(canceled)
+		} else {
+			replies = append(replies, submit(ctx))
+		}
+		waitPool(t, m, func() bool { s := m.Status(); return len(s) == 1 && s[0].Queued == i })
+	}
+	stop()
+	if res := <-skipped; !errors.Is(res.err, context.Canceled) {
+		t.Fatal(res)
+	}
+	fixture(t, m.root, "release")
+	for i, reply := range replies {
+		res := <-reply
+		if res.err != nil || len(res.items) != 1 || res.items[0].Line != i+1 {
+			t.Fatalf("request %d: %+v", i+1, res)
+		}
+	}
+	if len(commands()) != 1 {
+		t.Fatal("duplicate server")
+	}
+}
+
+func TestPoolExpiredBackoffBeforeCleanup(t *testing.T) {
+	m, commands := poolFixture(t, "1", "1m", "")
+	key := projectKey{"gopls", "one"}
+	// Reproduce a timer that has fired but has not yet acquired the lock.
+	old := &worker{phase: backoff, dir: "one", retryAt: time.Now().Add(-time.Second), failure: errDisconnected}
+	m.workers[key] = old
+	if len(m.Status()) != 0 {
+		t.Fatal("expired failure still visible")
+	}
+	q := Query{Op: "diagnostics", Path: "one/a.go"}
+	if _, err := m.Query(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	m.clearBackoff(key, old)
+	if _, err := m.Query(t.Context(), q); err != nil || len(commands()) != 1 {
+		t.Fatal("old cleanup removed the replacement", err)
+	}
+}
+
+func TestPoolRetryAfterCrash(t *testing.T) {
+	m, commands := poolFixture(t, "1", "1m", "")
+	m.retryDelay = 100 * time.Millisecond
+	q := Query{Op: "diagnostics", Path: "one/a.go"}
+	if _, err := m.Query(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	if err := commands()[0].Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitPool(t, m, func() bool { return len(m.Status()) == 0 })
+	if _, err := m.Query(t.Context(), q); err != nil || len(commands()) != 2 {
+		t.Fatal("failed to restart", err)
+	}
+}
+
+func TestPoolEvictsUnusedBeforePending(t *testing.T) {
+	m := New(t.TempDir(), direct)
+	defer m.Close()
+	m.limit = 2
+	a, b, c := projectKey{"gopls", "a"}, projectKey{"gopls", "b"}, projectKey{"gopls", "c"}
+	hot := &worker{phase: idle, jobs: make(chan *request, 1)}
+	cold := &worker{phase: idle, jobs: make(chan *request, 1), idleSince: time.Now()}
+	m.workers[a], m.workers[c] = hot, cold
+	m.pending = []*request{{ctx: t.Context(), key: b}, {ctx: t.Context(), key: a}}
+	m.schedule()
+	if hot.phase != busy || cold.phase != stopping || len(m.pending) != 1 || m.pending[0].key != b {
+		t.Fatal("evicted the requested server")
+	}
+}
+
+func TestPoolOldestWaiterGetsSlot(t *testing.T) {
+	m, commands := poolFixture(t, "1", "1m", "textDocument/diagnostic")
+	fixture(t, m.root, "MixedCase/go.mod", "MixedCase/main.go")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	first := asyncDiagnostics(ctx, m, "Example.java")
+	waitPool(t, m, func() bool { _, err := os.Stat(filepath.Join(m.root, "blocked")); return err == nil })
+	older := asyncDiagnostics(ctx, m, "MixedCase/main.go")
+	waitPool(t, m, func() bool { s := m.Status(); return len(s) == 2 && s[0].Phase == "queued" && s[0].Root == "MixedCase" })
+	var newer []<-chan error
+	for range 4 {
+		newer = append(newer, asyncDiagnostics(ctx, m, "Example.java"))
+	}
+	waitPool(t, m, func() bool { s := m.Status(); return len(s) == 2 && s[1].Queued == len(newer) })
+	fixture(t, m.root, "release")
+	for _, done := range append([]<-chan error{first, older}, newer...) {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cmds := commands(); len(cmds) != 3 || filepath.Base(cmds[1].Dir) != "MixedCase" || cmds[2].Dir != m.root {
+		t.Fatal("newer requests jumped the queue")
+	}
+}
+
+func TestPoolBusyAndIdle(t *testing.T) {
+	m, commands := poolFixture(t, "2", "1m", "textDocument/diagnostic")
+	fixture(t, m.root, "MixedCase/go.mod", "MixedCase/main.go")
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	active := asyncDiagnostics(ctx, m, "Example.java")
+	waitPool(t, m, func() bool { _, err := os.Stat(filepath.Join(m.root, "blocked")); return err == nil })
+	for _, path := range []string{"one/a.go", "MixedCase/main.go"} {
+		if err := <-asyncDiagnostics(ctx, m, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s := m.Status(); len(s) != 2 || s[0].Root != "MixedCase" || s[0].Phase != idle || s[1].Phase != busy {
+		t.Fatal(s)
+	}
+	if cmds := commands(); len(cmds) != 3 || cmds[1].ProcessState == nil {
+		t.Fatal("idle process not reaped")
+	}
+	fixture(t, m.root, "release")
+	if err := <-active; err != nil {
+		t.Fatal(err)
+	}
+}

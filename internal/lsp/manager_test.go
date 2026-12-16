@@ -175,3 +175,29 @@ func TestBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLSPCloseDisarmsDelayedKill(t *testing.T) {
+	root := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := direct(root, exe, "-test.run=^TestPortableServer$")
+	cmd.Env = append(cmd.Environ(), "AXONCODE_TEST_STDIO=1", "GORACE=atexit_sleep_ms=0")
+	var kills atomic.Int32
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c, err := start(ctx, cmd, root, root, "gopls", func(*exec.Cmd) error {
+		kills.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.close()
+	// Simulate a timeout callback that was scheduled but had not entered kill.
+	c.kill()
+	if cmd.ProcessState == nil || !cmd.ProcessState.Success() || kills.Load() != 0 {
+		t.Fatal("kill after graceful exit", cmd.ProcessState, kills.Load())
+	}
+}

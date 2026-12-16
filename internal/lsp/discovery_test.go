@@ -46,11 +46,13 @@ func TestPortableServer(t *testing.T) {
 	if os.Getenv("AXONCODE_TEST_STDIO") == "1" {
 		codec := jsonrpc2.VSCodeObjectCodec{}
 		in := bufio.NewReader(os.Stdin)
+		var sequence int
 		for {
 			var req struct {
 				ID     json.RawMessage
 				Method string
 				Params struct {
+					TextDocument     struct{ URI string }
 					RootURI          string
 					WorkspaceFolders []struct{ URI string }
 				}
@@ -76,6 +78,10 @@ func TestPortableServer(t *testing.T) {
 					os.Exit(2)
 				}
 				result = object{"capabilities": object{"diagnosticProvider": object{}}}
+			case "textDocument/definition":
+				// Return the order observed on the wire, independent of caller scheduling.
+				result = object{"uri": req.Params.TextDocument.URI, "range": object{"start": position{Line: sequence}}}
+				sequence++
 			case "textDocument/diagnostic":
 				result = object{"kind": "full", "items": []object{{"message": "fixture diagnostic", "severity": 1}}}
 			case "shutdown":
