@@ -81,7 +81,11 @@ func runLSP(args []string, out, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if len(args) == 3 && args[0] == "doctor" && args[1] == "--probe" && lsp.KnownServer(args[2]) {
+	if len(args) == 3 && args[0] == "doctor" && args[1] == "--probe" {
+		if !lsp.KnownServer(args[2]) {
+			fmt.Fprintln(stderr, "unknown server. Run axoncode lsp doctor to list supported servers.")
+			return 2
+		}
 		return tools.ProbeLSP(out, args[2], tools.SandboxMode(app.Settings().Sandbox))
 	}
 	fmt.Fprintln(stderr, "Usage: axoncode lsp doctor [--probe <server from doctor>]")
