@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sourcegraph/jsonrpc2"
 )
@@ -56,6 +57,17 @@ func TestPortableServer(t *testing.T) {
 			}
 			if err := codec.ReadObject(in, &req); err != nil {
 				os.Exit(1)
+			}
+			if req.Method == os.Getenv("AXONCODE_TEST_BLOCK_METHOD") && req.Method != "" {
+				if os.WriteFile("blocked", nil, 0600) != nil {
+					os.Exit(3)
+				}
+				for {
+					if _, err := os.Stat("release"); err == nil {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
 			}
 			var result any
 			switch req.Method {

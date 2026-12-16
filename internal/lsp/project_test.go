@@ -197,6 +197,7 @@ func TestProjectAccessErrors(t *testing.T) {
 // A canceled edit may leave one project initializing. Another project using
 // the same binary must still be able to complete a diagnostic request.
 func TestIndependentProjectStartup(t *testing.T) {
+	t.Setenv("AXONCODE_LSP_MAX_SERVERS", "2")
 	root := t.TempDir()
 	fixture(t, root, "one/go.mod", "one/a.go", "two/go.mod", "two/b.go")
 	exe, err := os.Executable()
@@ -257,7 +258,7 @@ func TestInactiveEditSkipsDiscovery(t *testing.T) {
 		}
 	}
 	check()
-	m.workers[projectKey{"gopls", "."}] = make(chan request)
+	m.workers[projectKey{"gopls", "."}] = &worker{phase: busy}
 	check()
 	q.Path = "../file.cs"
 	if _, err := m.Query(t.Context(), q); !errors.Is(err, ErrInput) {

@@ -193,6 +193,9 @@ func TestLSPRequestTimeoutAndCrash(t *testing.T) {
 		t.Fatal(msg)
 	}
 	edit("crash")
+	if report := lspProjects(t.Context(), "", 10); !strings.Contains(report.Output, "backoff queued=0 retry=") || starts.Load() != 1 {
+		t.Fatal(report)
+	}
 	if msg := edit("retry"); msg != "" || starts.Load() != 1 {
 		t.Fatal(msg, starts.Load())
 	}
@@ -210,5 +213,27 @@ func TestLSPSandboxStopsStartup(t *testing.T) {
 	SetSandboxMode(SandboxDocker)
 	if time.Since(before) > 3*time.Second || starts.Load() != 1 || semantic.manager != nil {
 		t.Fatal("startup survived sandbox switch")
+	}
+}
+
+func TestLSPRepeatedSandboxSwitch(t *testing.T) {
+	prev := CurrentSandboxMode()
+	defer SetSandboxMode(prev)
+	for range 3 {
+		SetSandboxMode(SandboxOff)
+		write, starts := mockLSP(t, "warm")
+		write("live")
+		if msg := EditDiagnostics(t.Context(), "use.go"); !strings.Contains(msg, "live") {
+			t.Fatal(msg)
+		}
+		manager := semantic.manager
+		if report := CodeGraph(map[string]any{"op": "projects"}); !strings.Contains(report.Output, "idle queued=0") || starts.Load() != 1 {
+			t.Fatal(report)
+		}
+		SetSandboxMode(SandboxDocker)
+		if len(manager.Status()) != 0 || semantic.manager != nil {
+			t.Fatal("server survived sandbox switch")
+		}
+		CloseLSP()
 	}
 }

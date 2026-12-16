@@ -58,6 +58,7 @@ type client struct {
 	uri             string
 	version         int
 	killOnce        sync.Once
+	killTree        func(*exec.Cmd) error
 	opened          map[string]bool
 	// The JSON-RPC reader publishes only for the current document.
 	mu        sync.Mutex
@@ -88,11 +89,12 @@ func connect(cmd *exec.Cmd, root, workspace string, codec jsonrpc2.ObjectCodec) 
 	return c, nil
 }
 
-func start(ctx context.Context, cmd *exec.Cmd, root, workspace, server string) (*client, error) {
+func start(ctx context.Context, cmd *exec.Cmd, root, workspace, server string, killTree func(*exec.Cmd) error) (*client, error) {
 	c, err := connect(cmd, root, workspace, jsonrpc2.VSCodeObjectCodec{})
 	if err != nil {
 		return nil, err
 	}
+	c.killTree = killTree
 	abort := context.AfterFunc(ctx, c.kill)
 	err = c.initialize(ctx, server)
 	if !abort() || err != nil {
@@ -205,7 +207,9 @@ func (c *client) disconnected() bool {
 func (c *client) kill() {
 	c.killOnce.Do(func() {
 		// Windows batch launchers leave the actual server holding the pipes.
-		if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(c.cmd.Path), "cmd.exe") {
+		if c.killTree != nil {
+			_ = c.killTree(c.cmd)
+		} else if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(c.cmd.Path), "cmd.exe") {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(c.cmd.Process.Pid)).Run()
@@ -222,7 +226,6 @@ func (c *client) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), grace)
 	defer cancel()
 	timer := time.AfterFunc(grace, c.kill)
-	defer timer.Stop()
 	if !c.disconnected() {
 		if c.conn.Call(ctx, "shutdown", nil, nil) == nil {
 			_ = c.conn.Notify(ctx, "exit", nil)
@@ -230,6 +233,10 @@ func (c *client) close() {
 	}
 	_ = c.conn.Close()
 	_ = c.cmd.Wait()
+	if !timer.Stop() {
+		// Join an in-flight process tree kill before releasing the slot.
+		c.kill()
+	}
 	if c.dataDir != "" {
 		removeTempDir(c.dataDir)
 	}

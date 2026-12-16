@@ -156,6 +156,8 @@ Workflow は JavaScript で記述し、`.axoncode/workflows/` に保存できま
 
 `CodeGraph` の `def` / `refs` に `path`、`line`、`name` または `column`（行と UTF-16 列は 1 始まり）を指定して位置を検索できます。`diagnostics` と `path` でファイルを診断します。通常は最初の LSP 問い合わせ後に編集時の診断が始まります。`AXONCODE_LSP=on` で最初の編集から診断し、`AXONCODE_LSP=off` で LSP を無効にできます。
 
+ワークスペースごとに最大 4 サーバー（`AXONCODE_LSP_MAX_SERVERS`）を実行し、10 分間アイドル状態が続くと終了します（`AXONCODE_LSP_IDLE_TIMEOUT`、例 `90s`、`5m`）。上限に達すると最後に使用してから最も時間が経ったアイドルサーバーを終了し、すべて使用中なら待機します。起動失敗や切断後は同じサーバーとプロジェクトルートで 5 秒間再試行を待ちます。CodeGraph の `op=projects` で状態、待機数、再試行時刻を確認できます。
+
 OCR は PaddleOCR で画像内の文字を抽出します。初回にモデルと辞書をダウンロードし、その後はオフラインで使用できます。ONNX Runtime も必要に応じてダウンロードされます。OCR は文字を抽出するもので、完全なマルチモーダル画像理解ではありません。
 
 ## データ保存

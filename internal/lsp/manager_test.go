@@ -101,7 +101,7 @@ func TestGopls(t *testing.T) {
 	if hits := query(diag); len(hits) != 0 {
 		t.Fatal(hits)
 	}
-	if len(m.workers) != 1 {
+	if len(m.Status()) != 1 {
 		t.Fatal("client not reused")
 	}
 	m.Close()
@@ -169,7 +169,7 @@ func TestBoundaries(t *testing.T) {
 	fixture(t, root, "a.go")
 	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 	defer cancel()
-	m.workers[projectKey{"gopls", "."}] = make(chan request)
+	m.workers[projectKey{"gopls", "."}] = &worker{phase: busy}
 	_, err := m.Query(ctx, Query{Path: "a.go", Op: "diagnostics"})
 	if err != context.DeadlineExceeded {
 		t.Fatal(err)
