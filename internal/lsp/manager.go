@@ -319,7 +319,7 @@ func (m *Manager) launch(lang language, root string) (*client, error) {
 	c, err := start(ctx, cmd, root, m.root, lang.server)
 	if err != nil {
 		if dataDir != "" {
-			removeJDTData(dataDir)
+			removeTempDir(dataDir)
 		}
 		return nil, fmt.Errorf("%s: %w", lang.server, err)
 	}
@@ -328,7 +328,7 @@ func (m *Manager) launch(lang language, root string) (*client, error) {
 }
 
 // Batch launchers can exit just before Java releases the last index handle.
-func removeJDTData(dir string) {
+func removeTempDir(dir string) {
 	for i := 0; i < 5; i++ {
 		if os.RemoveAll(dir) == nil {
 			return

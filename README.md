@@ -180,6 +180,8 @@ Workflow 使用 JavaScript 编排，可放在 `.axoncode/workflows/`。通过 `/
 
 运行 `axoncode lsp doctor` 查看每种语言对应的命令、发现路径和配置变量。检查无需 API Key，不启动服务，不验证运行时和项目依赖。默认查找 `PATH`。也可设置 `AXONCODE_LSP_<命令名>` 指定可执行文件的绝对路径（命令名转大写，连字符改为下划线）。例如 `AXONCODE_LSP_CSHARP_LS` 和 `AXONCODE_LSP_JDTLS`。显式路径无效时会报错。
 
+要验证某个服务能否启动，运行 `axoncode lsp doctor --probe rust-analyzer`，将参数替换为 doctor 列出的服务命令名。该命令只在独立临时目录启动指定服务，不扫描当前项目。Docker 模式或 `AXONCODE_LSP=off` 时禁止探测。`available` 仅表示 LSP 握手和正常退出成功，不保证项目能构建。超时为 20 秒（Java 和 C# 为 60 秒）。退出码 0 表示成功，1 表示探测失败或被禁用，2 表示参数或服务名无效。若提示 `missing-runtime`，请按建议补齐运行时或工具链组件。
+
 | 语言 | 服务器命令 |
 | --- | --- |
 | Go | `gopls` |

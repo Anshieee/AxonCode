@@ -3,10 +3,12 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"strconv"
+	"time"
 )
 
 // Windows 无进程组语义,启动时无需特殊设置。
@@ -18,7 +20,9 @@ func killProc(cmd *exec.Cmd) error {
 		return nil
 	}
 	pid := strconv.Itoa(cmd.Process.Pid)
-	if err := exec.Command("taskkill", "/T", "/F", "/PID", pid).Run(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", pid).Run(); err != nil {
 		// taskkill 不可用(或进程已没)时退而只杀主进程;进程已退出则视为已达成。
 		if kerr := cmd.Process.Kill(); kerr != nil && !errors.Is(kerr, os.ErrProcessDone) {
 			return kerr
