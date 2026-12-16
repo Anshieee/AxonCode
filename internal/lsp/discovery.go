@@ -51,7 +51,7 @@ func Doctor(w io.Writer) {
 	if mode == "" {
 		mode = "auto"
 	}
-	fmt.Fprintf(w, "AXONCODE_LSP=%s  (executable lookup only, servers are optional)\n", mode)
+	fmt.Fprintf(w, "AXONCODE_LSP=%s  (path-only, servers are optional. Use lsp doctor --probe <server> to test a handshake)\n", mode)
 	exts := map[string][]string{}
 	for ext, lang := range languages {
 		exts[lang.server] = append(exts[lang.server], ext)

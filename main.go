@@ -35,15 +35,7 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "lsp" {
-		if len(os.Args) != 3 || os.Args[2] != "doctor" {
-			fmt.Fprintln(os.Stderr, "Usage: axoncode lsp doctor")
-			os.Exit(2)
-		}
-		lsp.Doctor(os.Stdout)
-		if root, err := os.Getwd(); err == nil {
-			fmt.Fprint(os.Stdout, lsp.Detect(root))
-		}
-		return
+		os.Exit(runLSP(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	// 隐藏子命令:代码图谱构建子进程(由 codegraph.buildViaSubprocess re-exec 自身触发)。
 	// 在受内存看门狗限额的本进程里建图、gob 写 stdout,超内存自杀——防 tree-sitter / go-types
@@ -79,6 +71,21 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
+}
+
+func runLSP(args []string, out, stderr io.Writer) int {
+	if len(args) == 1 && args[0] == "doctor" {
+		lsp.Doctor(out)
+		if root, err := os.Getwd(); err == nil {
+			fmt.Fprint(out, lsp.Detect(root))
+		}
+		return 0
+	}
+	if len(args) == 3 && args[0] == "doctor" && args[1] == "--probe" && lsp.KnownServer(args[2]) {
+		return tools.ProbeLSP(out, args[2], tools.SandboxMode(app.Settings().Sandbox))
+	}
+	fmt.Fprintln(stderr, "Usage: axoncode lsp doctor [--probe <server from doctor>]")
+	return 2
 }
 
 // loadOrEmptyConfig:

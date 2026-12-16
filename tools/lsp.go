@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,23 @@ func lspCommand(mode SandboxMode, root, exe string, args ...string) *exec.Cmd {
 	}
 	cmd.Dir = root
 	return cmd
+}
+
+// ProbeLSP runs before workspace initialization. Never fall back to a host
+// process in Docker mode or initialize CodeGraph for the current directory.
+func ProbeLSP(out io.Writer, server string, mode SandboxMode) int {
+	if mode == SandboxDocker || CurrentSandboxMode() == SandboxDocker || os.Getenv("AXONCODE_LSP") == "off" {
+		fmt.Fprintln(out, "disabled: host LSP unavailable in Docker or with AXONCODE_LSP=off")
+		return 1
+	}
+	if mode != SandboxOff {
+		mode = SandboxNative
+	}
+	return lsp.Probe(out, server, func(root, exe string, args ...string) *exec.Cmd {
+		cmd := lspCommand(mode, root, exe, args...)
+		setPgid(cmd)
+		return cmd
+	}, killProc)
 }
 
 func queryLSP(ctx context.Context, q lsp.Query) ([]lsp.Item, error) {

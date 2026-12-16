@@ -21,6 +21,14 @@ func init() {
 	}
 }
 
+func TestProbeLSPDocker(t *testing.T) {
+	t.Setenv("AXONCODE_LSP", "auto")
+	var out strings.Builder
+	if code := ProbeLSP(&out, "gopls", SandboxDocker); code != 1 || !strings.Contains(out.String(), "disabled") {
+		t.Fatal(code, out.String())
+	}
+}
+
 func graphFixture(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()

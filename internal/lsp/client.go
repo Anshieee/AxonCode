@@ -67,7 +67,7 @@ type client struct {
 	updates   chan []diagnostic
 }
 
-func start(ctx context.Context, cmd *exec.Cmd, root, workspace, server string) (*client, error) {
+func connect(cmd *exec.Cmd, root, workspace string, codec jsonrpc2.ObjectCodec) (*client, error) {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -77,7 +77,7 @@ func start(ctx context.Context, cmd *exec.Cmd, root, workspace, server string) (
 		in.Close()
 		return nil, err
 	}
-	stream := jsonrpc2.NewBufferedStream(pipes{out, in}, jsonrpc2.VSCodeObjectCodec{})
+	stream := jsonrpc2.NewBufferedStream(pipes{out, in}, codec)
 	if err = cmd.Start(); err != nil {
 		stream.Close()
 		return nil, err
@@ -85,6 +85,14 @@ func start(ctx context.Context, cmd *exec.Cmd, root, workspace, server string) (
 	c := &client{cmd: cmd, root: root, workspace: workspace}
 	handler := jsonrpc2.HandlerWithError(c.handle).SuppressErrClosed()
 	c.conn = jsonrpc2.NewConn(context.Background(), stream, handler, jsonrpc2.SetLogger(log.New(io.Discard, "", 0)))
+	return c, nil
+}
+
+func start(ctx context.Context, cmd *exec.Cmd, root, workspace, server string) (*client, error) {
+	c, err := connect(cmd, root, workspace, jsonrpc2.VSCodeObjectCodec{})
+	if err != nil {
+		return nil, err
+	}
 	abort := context.AfterFunc(ctx, c.kill)
 	err = c.initialize(ctx, server)
 	if !abort() || err != nil {
@@ -107,7 +115,7 @@ func (c *client) initialize(ctx context.Context, server string) error {
 		opts["embeddedLanguages"] = object{"css": true, "javascript": true}
 	}
 	var result struct {
-		Capabilities struct {
+		Capabilities *struct {
 			DiagnosticProvider any
 			PositionEncoding   string
 		}
@@ -122,6 +130,9 @@ func (c *client) initialize(ctx context.Context, server string) error {
 	}, &result)
 	if err != nil {
 		return err
+	}
+	if result.Capabilities == nil {
+		return errors.New("missing LSP server capabilities")
 	}
 	if enc := result.Capabilities.PositionEncoding; enc != "" && enc != "utf-16" {
 		return fmt.Errorf("不支持位置编码 %s", enc)
@@ -220,7 +231,7 @@ func (c *client) close() {
 	_ = c.conn.Close()
 	_ = c.cmd.Wait()
 	if c.dataDir != "" {
-		removeJDTData(c.dataDir)
+		removeTempDir(c.dataDir)
 	}
 }
 
