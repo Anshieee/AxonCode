@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -1118,7 +1119,11 @@ func StartStream(
 						}
 					}
 				default:
-					result = executeTool(ctx, tc, mode, &lastFile)
+					toolCtx := ctx
+					if tc.Function.Name == "CodeGraph" && ctx.Value(interactiveKey{}) == true {
+						toolCtx = tools.WithLSPInstallPrompt(ctx, installPrompt(ch))
+					}
+					result = executeTool(toolCtx, tc, mode, &lastFile)
 				}
 
 				if result.Success {
@@ -1772,10 +1777,15 @@ func runExecutorGuarded(ctx context.Context, t *tools.Tool, args map[string]any)
 		return t.Executor(args)
 	}
 	d, guarded := fsToolTimeout[t.Name]
+	if t.Name == "CodeGraph" && args["path"] != nil && (ctx.Value(interactiveKey{}) == true || os.Getenv("AXONCODE_LSP_INSTALL") == "allow") {
+		d = 12 * time.Minute
+	}
 	if !guarded {
 		return run()
 	}
 	done := make(chan tools.ToolResult, 1)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() { done <- run() }()
 	select {
 	case res := <-done:

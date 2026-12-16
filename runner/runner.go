@@ -61,6 +61,9 @@ func (r *Runner) Active() *Turn {
 
 func (r *Runner) StartChat(ctx context.Context, req Request) (*Turn, error) {
 	return r.start(ctx, req, func(ctx context.Context) <-chan agent.Event {
+		if r.opts.Interactive {
+			ctx = agent.WithInteractivePrompts(ctx)
+		}
 		return agent.StartStream(ctx, req.Models, req.History, req.Mode, req.Workspace,
 			req.SkillCatalog, req.Summary, req.ForceRole, req.WorkingMode)
 	})
