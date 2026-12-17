@@ -75,7 +75,8 @@ type installAttempt struct {
 }
 
 func (m *Manager) ensure(ctx context.Context, r release, failed string, confirm ConfirmInstall) error {
-	if path := r.managed(); path != "" && path != failed {
+	managed := r.managed()
+	if managed != "" && managed != failed {
 		return nil
 	}
 	policy := os.Getenv("AXONCODE_LSP_INSTALL")
@@ -88,12 +89,36 @@ func (m *Manager) ensure(ctx context.Context, r release, failed string, confirm 
 	if r.server == "intelephense" && confirm == nil {
 		return errors.New("Intelephense 需要交互确认许可")
 	}
-	r, err := r.pinned()
+	// Repairs follow the active release, including an explicitly upgraded pin.
+	dir, err := r.directory()
+	if err != nil {
+		return err
+	}
+	current, err := r.read(dir)
+	if err != nil {
+		return err
+	}
+	version := r.version
+	if current.Active != "" {
+		version = current.Versions[current.Active].Version
+	}
+	r, err = r.forVersion(version)
 	if err != nil {
 		return err
 	}
 	key := installKey{r.server, r.version, policy, r.digest}
 	m.mu.Lock()
+	// A successful attempt only suppresses retries while that installation
+	// exists. Explicit uninstall must permit a fresh prompt in this workspace.
+	if prev := m.installs[key]; prev != nil {
+		select {
+		case <-prev.done:
+			if prev.err == nil && (managed == "" || prev.installed != managed) {
+				delete(m.installs, key)
+			}
+		default:
+		}
+	}
 	if prev := m.installs[key]; prev != nil {
 		m.mu.Unlock()
 		select {
@@ -155,6 +180,9 @@ func (m *Manager) installLocked(ctx context.Context, r release, failed string, c
 	if path := registry[r.server].managed(); path != "" && path != failed {
 		return nil
 	}
+	if current.Active != "" && current.Versions[current.Active].Version != r.version {
+		return errors.New("托管版本已改变，请在 /lsp 中检查")
+	}
 	prompt := fmt.Sprintf("下载并安装 %s %s (%s, %s)？\n来源 %s\n目录 %s", r.server, r.version, platform, r.requirement, r.source, dir)
 	if r.server == "typescript-language-server" {
 		prompt += "\n同时安装 typescript@" + typescriptVersion
@@ -181,6 +209,10 @@ func cleanupStages(dir string, current manifest) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if manifestTemp.MatchString(name) && entry.Type().IsRegular() {
+			_ = os.Remove(filepath.Join(dir, name))
+			continue
+		}
 		if !entry.IsDir() || !strings.HasPrefix(name, ".stage-") {
 			continue
 		}
@@ -218,6 +250,30 @@ func (m *Manager) install(ctx context.Context, r release, dir string, current ma
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	if err = m.verify(ctx, r, stage); err != nil {
+		return err
+	}
+	id := r.version + "-" + strings.TrimPrefix(filepath.Base(stage), ".stage-")
+	dest := filepath.Join(dir, id)
+	if err = os.Rename(stage, dest); err != nil {
+		return err
+	}
+	stage = dest
+	current.Versions[id] = installation{r.version, r.source, digest, r.requirement, r.entry(), time.Now().UTC()}
+	current.Previous, current.Active = current.Active, id
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = current.save(dir); err != nil {
+		return err
+	}
+	stage = ""
+	// Keep the ownership marker through rename and manifest commit.
+	_ = os.Remove(filepath.Join(dest, stageMarker))
+	return nil
+}
+
+func (m *Manager) verify(ctx context.Context, r release, stage string) error {
 	// Validate a private candidate against an empty project. No project code
 	// or shared Eclipse state participates in deciding what to activate.
 	probeRoot, err := os.MkdirTemp("", "axoncode-install-probe-")
@@ -228,31 +284,10 @@ func (m *Manager) install(ctx context.Context, r release, dir string, current ma
 	probeCtx, cancel := context.WithTimeout(ctx, m.startupTimeout(r.server))
 	defer cancel()
 	lang, _ := serverLanguage(r.server)
-	c, err := m.startServer(probeCtx, lang, probeRoot, filepath.Join(stage, r.entry()))
+	c, err := m.startServer(probeCtx, r, lang, probeRoot, filepath.Join(stage, r.entry()))
 	if err != nil {
 		return fmt.Errorf("安装握手失败: %w", err)
 	}
 	c.close()
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	if err = os.Remove(marker); err != nil {
-		return err
-	}
-	id := r.version + "-" + strings.TrimPrefix(filepath.Base(stage), ".stage-")
-	dest := filepath.Join(dir, id)
-	if err = os.Rename(stage, dest); err != nil {
-		return err
-	}
-	stage = dest
-	current.Versions[id] = installation{r.version, r.source, digest, r.requirement, r.entry(), time.Now().UTC()}
-	current.Active = id
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	if err = current.save(dir); err != nil {
-		return err
-	}
-	stage = ""
-	return nil
+	return ctx.Err()
 }

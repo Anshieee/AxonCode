@@ -67,7 +67,8 @@ func (r release) checkRuntime(ctx context.Context) error {
 		return nil
 	case r.server == "gopls":
 		out, err := goCommand(ctx, os.TempDir(), "env", "GOVERSION").Output()
-		if err == nil && version.Compare(strings.TrimSpace(string(out)), "go1.25") >= 0 {
+		minimum := "go" + strings.TrimPrefix(r.requirement, "Go >= ")
+		if err == nil && version.Compare(strings.TrimSpace(string(out)), minimum) >= 0 {
 			return nil
 		}
 		return fmt.Errorf("%s 需要 %s，请检查 PATH", r.server, r.requirement)
@@ -87,10 +88,31 @@ func (r release) checkRuntime(ctx context.Context) error {
 	return fmt.Errorf("%s 需要 %s，请检查 PATH 或 JAVA_HOME", r.server, r.requirement)
 }
 
+// A process may start from a generation superseded after Resolve.
+func launchRelease(server, exe string) release {
+	r := registry[server]
+	dir, err := r.directory()
+	if err != nil {
+		return r
+	}
+	rel, err := filepath.Rel(dir, exe)
+	if err != nil || !filepath.IsLocal(rel) {
+		return r
+	}
+	id, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	if version, ok := generationVersion(id); ok {
+		if candidate, err := r.forVersion(version); err == nil {
+			return candidate
+		}
+	}
+	return r
+}
+
 // Managed Eclipse distributions are launched directly, without shell scripts
 // or Python. Keep writable configuration and indexes private to this process.
-func launchArgs(server, exe, data string, args []string) (string, []string, error) {
-	if r := registry[server]; r.npmPackage != "" && filepath.Base(exe) == "package.json" {
+func launchArgs(r release, exe, data string, args []string) (string, []string, error) {
+	server := r.server
+	if r.npmPackage != "" && filepath.Base(exe) == "package.json" {
 		return r.nodeArgs(exe, args)
 	}
 	if server != "jdtls" {

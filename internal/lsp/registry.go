@@ -91,3 +91,56 @@ func manual(server string) string {
 	}
 	return fmt.Sprintf("请手动安装 %s 到 PATH 或设置 %s 为可执行文件绝对路径", server, executableKey(server))
 }
+
+// The first release is the automatic install default. Append trusted
+// upgrade targets in order, retaining prior entries for pins and rollback.
+func (r release) catalog() []release {
+	versions := []release{r}
+	switch r.server {
+	case "pyright-langserver":
+		versions = append(versions, npmRelease(r.server, r.npmPackage, "1.1.407"))
+	case "typescript-language-server":
+		versions = append(versions, npmRelease(r.server, r.npmPackage, "4.4.0"))
+	case "gopls":
+		next := r
+		next.version = "v0.23.0"
+		next.digest = "h1:Dn6mf9WXu9iLnTftDDMb9wV0c6Se7PjzEMqP0LEe08Y="
+		next.requirement = "Go >= 1.26"
+		versions = append(versions, next)
+	}
+	return versions
+}
+
+func (r release) latest() release {
+	versions := r.catalog()
+	return versions[len(versions)-1]
+}
+
+func (r release) known(version string) bool {
+	for _, candidate := range r.catalog() {
+		if candidate.version == version {
+			return true
+		}
+	}
+	return false
+}
+
+func (r release) forVersion(version string) (release, error) {
+	for _, candidate := range r.catalog() {
+		if candidate.version == version {
+			return candidate.pinned()
+		}
+	}
+	return r, fmt.Errorf("未知版本 %s", version)
+}
+
+func (r release) preview(change string) string {
+	prompt := change + " · " + r.source + " · " + r.requirement
+	switch r.server {
+	case "intelephense":
+		prompt += " · 确认即接受许可 https://intelephense.com/"
+	case "typescript-language-server":
+		prompt += " + typescript@" + typescriptVersion
+	}
+	return prompt
+}
