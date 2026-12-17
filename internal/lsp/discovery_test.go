@@ -50,6 +50,8 @@ func TestPortableServer(t *testing.T) {
 		codec := jsonrpc2.VSCodeObjectCodec{}
 		in := bufio.NewReader(os.Stdin)
 		var sequence int
+		var opened string
+		mode := os.Getenv("AXONCODE_TEST_MATRIX_MODE")
 		for {
 			var req struct {
 				ID     json.RawMessage
@@ -81,12 +83,43 @@ func TestPortableServer(t *testing.T) {
 					os.Exit(2)
 				}
 				result = object{"capabilities": object{"diagnosticProvider": object{}}}
+				if mode == "push" {
+					result = object{"capabilities": object{}}
+				}
+			case "textDocument/didOpen":
+				opened = req.Params.TextDocument.URI
+				if mode == "push" {
+					for i, items := range [][]object{{}, {{"severity": 1, "message": "late"}}} {
+						if i > 0 {
+							time.Sleep(500 * time.Millisecond)
+						}
+						params := object{"uri": opened, "diagnostics": items}
+						if codec.WriteObject(os.Stdout, object{"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params}) != nil {
+							os.Exit(5)
+						}
+					}
+				}
+				continue
+			case "textDocument/didChange":
+				if mode != "" {
+					os.Exit(6)
+				}
+				continue
 			case "textDocument/definition":
 				// Return the order observed on the wire, independent of caller scheduling.
 				result = object{"uri": req.Params.TextDocument.URI, "range": object{"start": position{Line: sequence}}}
 				sequence++
 			case "textDocument/diagnostic":
+				if want := os.Getenv("AXONCODE_TEST_OPEN_URI"); want != "" {
+					if _, err := os.Stat("Example.java"); err != nil || opened != want || req.Params.TextDocument.URI != want {
+						os.Exit(4)
+					}
+				}
 				result = object{"kind": "full", "items": []object{{"message": "fixture diagnostic", "severity": 1}}}
+				if mode == "pull" && sequence == 0 {
+					result = object{"kind": "full", "items": nil}
+					sequence++
+				}
 			case "shutdown":
 			case "exit":
 				os.Exit(0)
@@ -110,7 +143,13 @@ func TestPortableServer(t *testing.T) {
 	if !strings.Contains(out.String(), "found "+exe) {
 		t.Fatal(out.String())
 	}
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "sample project #1")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fileURI(root), "sample%20project%20%231") {
+		t.Fatal(fileURI(root))
+	}
 	if err := os.WriteFile(filepath.Join(root, "Example.java"), []byte("class Example {}"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +161,9 @@ func TestPortableServer(t *testing.T) {
 		data = args[1]
 		cmd := exec.Command(path, "-test.run=^TestPortableServer$")
 		cmd.Dir = dir
-		cmd.Env = append(cmd.Environ(), "AXONCODE_TEST_STDIO=1")
+		cmd.Env = append(cmd.Environ(), "AXONCODE_TEST_STDIO=1",
+			"AXONCODE_TEST_ROOT_URI="+fileURI(root),
+			"AXONCODE_TEST_OPEN_URI="+fileURI(filepath.Join(root, "Example.java")))
 		return cmd
 	})
 	defer m.Close()

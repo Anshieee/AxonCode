@@ -1,0 +1,123 @@
+name: LSP runtime matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  real:
+    name: LSP (${{ matrix.os }}, ${{ matrix.language }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        language: [go, java, typescript]
+        include:
+          - {os: ubuntu-24.04, language: rust}
+          - {os: ubuntu-24.04, language: c}
+          - {os: ubuntu-24.04, language: cpp}
+          - {os: ubuntu-24.04, language: csharp}
+    defaults:
+      run:
+        shell: bash
+    env:
+      AXON_TEST_LSP_MATRIX: ${{ matrix.language }}
+      GOTOOLCHAIN: local
+      RUSTUP_TOOLCHAIN: 1.92.0
+      DOTNET_SDK: 8.0.408
+    steps:
+      - name: Verify runner architecture
+        run: |
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64|Windows/X64|macOS/ARM64) ;;
+            *) echo "::error::Unexpected runtime platform $RUNNER_OS/$RUNNER_ARCH"; exit 1 ;;
+          esac
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v5
+        if: matrix.language == 'java'
+        with:
+          distribution: temurin
+          java-version: '21.0.9+10'
+      - uses: actions/setup-node@v6
+        if: matrix.language == 'typescript'
+        with:
+          node-version: '22.16.0'
+      - uses: actions/setup-dotnet@v5
+        if: matrix.language == 'csharp'
+        with:
+          dotnet-version: ${{ env.DOTNET_SDK }}
+      - name: Install and identify pinned tools
+        run: |
+          exec > >(tee versions.log) 2>&1
+          go version
+          case "$AXON_TEST_LSP_MATRIX" in
+            go)
+              go install golang.org/x/tools/gopls@v0.21.1 ;;
+            java) java -version ;;
+            typescript) node --version ;;
+            rust)
+              rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-analyzer,rust-src
+              rustup run "$RUSTUP_TOOLCHAIN" rustc --version ;;
+            c|cpp)
+              python3 -m venv "$RUNNER_TEMP/llvm"
+              source "$RUNNER_TEMP/llvm/bin/activate"
+              python -m pip install --quiet clangd==21.1.8
+              echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH" ;;
+            csharp)
+              printf '{"sdk":{"version":"%s","rollForward":"disable"}}' "$DOTNET_SDK" > global.json
+              dotnet --version
+              dotnet tool install csharp-ls --version 0.16.0 --tool-path "$RUNNER_TEMP/tools"
+              echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH" ;;
+            *) exit 1 ;;
+          esac
+      - name: Require a real diagnostic and a clean control
+        id: runtime
+        run: |
+          go test -count=1 -timeout 12m -v -run '^TestLSPMatrix$' ./internal/lsp 2>&1 | tee runtime.log
+          grep -q '^--- PASS: TestLSPMatrix ' runtime.log
+      - name: Report runtime coverage
+        if: always()
+        env:
+          RESULT: ${{ steps.runtime.outcome }}
+        run: |
+          {
+            echo "### $RUNNER_OS/$RUNNER_ARCH · $AXON_TEST_LSP_MATRIX · $RESULT"
+            if [[ "$RESULT" == skipped ]]; then
+              echo "No runtime coverage. Setup failed or the job was cancelled."
+            elif [[ "$RESULT" != success ]]; then
+              echo "Required test failed, skipped or missing. See logs below and the failed step."
+            fi
+            echo '~~~'
+            for log in versions.log runtime.log; do
+              if [[ -f "$log" ]]; then tail -n 40 "$log"; fi
+            done
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  coverage:
+    needs: real
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Record exclusions and require every case
+        env:
+          RESULT: ${{ needs.real.result }}
+        run: |
+          echo "### Required runtime cases · $RESULT" >> "$GITHUB_STEP_SUMMARY"
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### Runtime scope
+          Only successful native cases above count. Compilation is reported separately by CI.
+          Linux and Windows arm64 and macOS amd64 have no runtime runner in this matrix.
+          Rust, C, C++ and C# run only on Linux amd64.
+          Python, HTML, CSS and PHP are outside this pinned suite on all platforms.
+          EOF
+          [[ "$RESULT" == success ]]

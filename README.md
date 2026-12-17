@@ -284,6 +284,12 @@ go tool cover -html=coverage.out
 
 ### 持续集成
 
+普通 PR 通过 `go test -short` 离线检查 LSP 协议，包括 UTF-16 定位、空格路径、推送和拉取诊断、过期消息及取消请求。无需安装 IDE 或语言服务器。
+
+在 Actions 手动运行 [LSP runtime matrix](.github/workflows/lsp.yml) 可验证真实服务器。Go、Java、TypeScript 在 Linux amd64、Windows amd64 和 macOS arm64 上运行。Rust、C、C++ 和 C#（.NET SDK 8.0.408）另在 Linux amd64 上运行。每项用错误代码和正确代码分别验证诊断。服务缺失、测试未执行或跳过均会导致该项失败。Summary 显示实际平台、工具版本、结果和未覆盖范围。Linux 和 Windows 的 arm64 目标仅做交叉编译。
+
+本地单项复现可在 Bash 执行 `AXON_TEST_LSP_MATRIX=go go test -count=1 -v -run '^TestLSPMatrix$' ./internal/lsp`。可选值为 `go`、`java`、`typescript`、`rust`、`c`、`cpp`、`csharp`。Java 和 TypeScript 会在临时目录联网安装锁定的服务器。Rust 需要设置工作流指定的 `RUSTUP_TOOLCHAIN` 并安装对应的 rust-analyzer 组件。其余用例从 PATH 查找服务器并校验[仓库版本](internal/lsp/registry.go)。C# 使用 `dotnet tool install --tool-path` 安装的 csharp-ls，指定 `DOTNET_SDK` 可复现 CI 的 SDK 选择，未指定时使用本机兼容 SDK。
+
 [CI](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml) 在分支推送和 PR 创建、更新、重新打开时运行。同仓库已有 PR 的功能分支由 PR 检查覆盖。仅修改根目录 README、贡献指南、文档目录中的 Markdown 或 Issue 模板时只运行范围判断和汇总。内嵌 Skill 变更仍执行完整检查。手动运行可强制全量验证，并选跑 golangci-lint。
 
 | 检查 | 范围 |
