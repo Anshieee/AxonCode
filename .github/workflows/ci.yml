@@ -115,7 +115,7 @@ jobs:
         run: |
           for arch in amd64 arm64; do
             GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/axoncode-$arch" .
-            echo "- Built $GOOS/$arch (CGO disabled)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Built $GOOS/$arch (compile only, CGO disabled, no runtime coverage)" >> "$GITHUB_STEP_SUMMARY"
           done
 
   result:

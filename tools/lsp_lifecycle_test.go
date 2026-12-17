@@ -27,11 +27,13 @@ func TestLSPHelper(t *testing.T) {
 	codec := jsonrpc2.VSCodeObjectCodec{}
 	type obj = map[string]any
 	var text string
+	var pendingID any
 	for {
 		var r struct {
 			ID     any
 			Method string
 			Params struct {
+				ID           any
 				TextDocument struct {
 					Text, URI string
 					Version   int
@@ -41,6 +43,14 @@ func TestLSPHelper(t *testing.T) {
 		}
 		if codec.ReadObject(in, &r) != nil {
 			os.Exit(0)
+		}
+		// The next request must not overtake cancellation of the slow call.
+		if pendingID != nil {
+			if r.Method != "$/cancelRequest" || r.Params.ID != pendingID {
+				os.Exit(1)
+			}
+			pendingID = nil
+			continue
 		}
 		var result any
 		switch r.Method {
@@ -87,7 +97,8 @@ func TestLSPHelper(t *testing.T) {
 			case "crash":
 				os.Exit(1)
 			case "slow":
-				time.Sleep(500 * time.Millisecond)
+				pendingID = r.ID
+				continue
 			case "rewrite":
 				if err := os.WriteFile("use.go", []byte("fixed"), 0644); err != nil {
 					os.Exit(1)

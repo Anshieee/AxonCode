@@ -59,7 +59,8 @@ jobs:
       - name: Test summary
         if: always()
         run: |
-          echo "### $RUNNER_OS native checks — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "### $RUNNER_OS/$RUNNER_ARCH native checks — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Offline tests only. Real LSP coverage is reported by the LSP runtime matrix." >> "$GITHUB_STEP_SUMMARY"
           if [[ -f tests.log ]]; then
             awk '$1 == "ok" { ok++ } $1 == "FAIL" && NF > 1 { failed++ }
                  END { printf "Packages passed: %d, failed: %d\n", ok, failed }' tests.log >> "$GITHUB_STEP_SUMMARY"
