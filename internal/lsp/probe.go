@@ -51,6 +51,11 @@ func probe(ctx context.Context, w io.Writer, server string, command Command, kil
 	if err != nil {
 		return fail("not-found", "check PATH or set "+executableKey(server)+" to an absolute executable path")
 	}
+	release, err := hold(server, exe)
+	if err != nil {
+		return fail("startup-failed", err.Error())
+	}
+	defer release()
 	root, err := os.MkdirTemp("", "axoncode-lsp-probe-")
 	if err != nil {
 		return fail("startup-failed", "check temporary directory permissions")
@@ -60,7 +65,7 @@ func probe(ctx context.Context, w io.Writer, server string, command Command, kil
 	if err != nil {
 		return fail("startup-failed", "check the temporary directory path")
 	}
-	exe, args, err := launchArgs(server, exe, filepath.Join(root, ".data"), lang.args)
+	exe, args, err := launchArgs(launchRelease(server, exe), exe, filepath.Join(root, ".data"), lang.args)
 	if err != nil {
 		return fail("missing-runtime", "check JAVA_HOME and JDK installation")
 	}

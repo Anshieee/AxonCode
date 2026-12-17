@@ -12,6 +12,9 @@ import (
 // One manifest and writer lock per server/platform. Active identifies an
 // immutable generation, so a repair can retain even the same release twice.
 type manifest struct {
+	Pending  []string                `json:"pendingRemoval,omitempty"`
+	Pinned   bool                    `json:"pinned,omitempty"`
+	Previous string                  `json:"previous,omitempty"`
 	Schema   int                     `json:"schema"`
 	Server   string                  `json:"server"`
 	Platform string                  `json:"platform"`
@@ -31,7 +34,7 @@ func (r release) read(dir string) (manifest, error) {
 	var m manifest
 	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		return manifest{1, r.server, platform, "", make(map[string]installation)}, nil
+		return manifest{Schema: 1, Server: r.server, Platform: platform, Versions: make(map[string]installation)}, nil
 	}
 	if err != nil {
 		return m, err
@@ -39,8 +42,22 @@ func (r release) read(dir string) (manifest, error) {
 	if err = json.Unmarshal(b, &m); err != nil {
 		return m, err
 	}
-	if m.Schema != 1 || m.Server != r.server || m.Platform != platform || m.Versions == nil || !filepath.IsLocal(m.Active) || filepath.Base(m.Active) != m.Active || m.Active == "." {
+	if m.Schema != 1 || m.Server != r.server || m.Platform != platform || m.Versions == nil {
 		return m, fmt.Errorf("invalid LSP manifest in %s", dir)
+	}
+	for id := range m.Versions {
+		if !filepath.IsLocal(id) || filepath.Base(id) != id || id == "." {
+			return m, fmt.Errorf("invalid generation %q", id)
+		}
+	}
+	for _, id := range m.Pending {
+		_, live := m.Versions[id]
+		if live || !generationPattern.MatchString(id) {
+			return m, fmt.Errorf("invalid pending generation %q", id)
+		}
+	}
+	if m.Active == "" && len(m.Versions) == 0 {
+		return m, nil
 	}
 	if _, ok := m.Versions[m.Active]; !ok {
 		return m, fmt.Errorf("unknown active installation in %s", dir)
@@ -52,10 +69,6 @@ func (r release) managed() string {
 	if !r.supported() {
 		return ""
 	}
-	r, err := r.pinned()
-	if err != nil {
-		return ""
-	}
 	dir, err := r.directory()
 	if err != nil {
 		return ""
@@ -65,7 +78,8 @@ func (r release) managed() string {
 		return ""
 	}
 	v := m.Versions[m.Active]
-	if v.Entry != r.entry() || v.Source != r.source || !r.validDigest(v.Digest) || v.Version != r.version {
+	r, err = r.forVersion(v.Version)
+	if err != nil || v.Entry != r.entry() || v.Source != r.source || !r.validDigest(v.Digest) || v.Version != r.version {
 		return ""
 	}
 	path := filepath.Join(dir, m.Active, v.Entry)

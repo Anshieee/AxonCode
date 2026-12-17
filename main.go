@@ -34,6 +34,13 @@ func main() {
 		fmt.Printf("AxonCode %s (commit %s, built %s)\n", version, commit, date)
 		return
 	}
+	if len(os.Args) == 2 && (os.Args[1] == "/lsp" || os.Args[1] == "lsp") {
+		if err := cli.RunLSP(context.Background(), os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "lsp" {
 		os.Exit(runLSP(os.Args[2:], os.Stdout, os.Stderr))
 	}

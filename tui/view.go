@@ -331,6 +331,9 @@ func (m model) View() tea.View {
 	if m.showWorkingModeModal {
 		mainUI = overlayCentered(mainUI, m.workingModeModalBlock(), m.width, m.height)
 	}
+	if m.lspMenu != nil {
+		mainUI = overlayCentered(mainUI, m.lspBlock(), m.width, m.height)
+	}
 	if m.showModelModal {
 		mainUI = overlayCentered(mainUI, m.modelModalBlock(), m.width, m.height)
 	}
@@ -365,7 +368,7 @@ func (m model) View() tea.View {
 	v := m.wrapView(normalizeFrame(mainUI, m.width, m.height))
 
 	// === 9. 真实终端光标定位 ===
-	modalOpen := m.showSetup || m.showLangModal || m.showWorkingModeModal ||
+	modalOpen := m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal ||
 		m.showModelModal || m.showSandboxModal || m.showProviderModal ||
 		m.showReasoningModal || m.showMcpAdd || m.showWebConfig ||
 		m.showMcpDelete || m.showSkillAdd || m.showSkillDelete ||

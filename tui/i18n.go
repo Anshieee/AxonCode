@@ -496,6 +496,7 @@ var translations = map[string]map[Lang]string{
 		LangZH: "↑/↓ 选择 · Enter 确认 · Esc 取消",
 		LangEN: "↑/↓ select · Enter confirm · Esc cancel",
 	},
+	"cmd.lsp.desc": {LangZH: "管理语言服务器版本", LangEN: "Manage language server versions"},
 	"cmd.model.desc": {
 		LangZH: "锁定/自动选择模型 (auto|flash|pro)",
 		LangEN: "Pin/auto-select model (auto|flash|pro)",

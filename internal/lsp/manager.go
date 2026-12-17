@@ -258,7 +258,16 @@ func (m *Manager) run(w *worker, s *serverState, r *request) ([]Item, error) {
 			err = fmt.Errorf("%s: %w (axoncode lsp doctor)", lang.server, resolveErr)
 		} else {
 			launchCtx, cancel := context.WithTimeout(m.ctx, m.startupTimeout(lang.server))
-			s.client, err = m.startServer(launchCtx, lang, filepath.Join(m.root, w.dir), exe)
+			var release func()
+			release, err = hold(lang.server, exe)
+			if err == nil {
+				s.client, err = m.startServer(launchCtx, launchRelease(lang.server, exe), lang, filepath.Join(m.root, w.dir), exe)
+				if err != nil {
+					release()
+				} else {
+					s.client.release = release
+				}
+			}
 			cancel()
 		}
 		if err != nil {
@@ -293,7 +302,7 @@ func (m *Manager) run(w *worker, s *serverState, r *request) ([]Item, error) {
 	return items, err
 }
 
-func (m *Manager) startServer(ctx context.Context, lang language, root, exe string) (*client, error) {
+func (m *Manager) startServer(ctx context.Context, r release, lang language, root, exe string) (*client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -306,7 +315,7 @@ func (m *Manager) startServer(ctx context.Context, lang language, root, exe stri
 			return nil, err
 		}
 	}
-	exe, args, err := launchArgs(lang.server, exe, dataDir, lang.args)
+	exe, args, err := launchArgs(r, exe, dataDir, lang.args)
 	if err != nil {
 		if dataDir != "" {
 			removeTempDir(dataDir)

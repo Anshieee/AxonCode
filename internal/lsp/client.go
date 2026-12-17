@@ -50,6 +50,7 @@ type pipes struct {
 func (p pipes) Close() error { return errors.Join(p.WriteCloser.Close(), p.ReadCloser.Close()) }
 
 type client struct {
+	release         func()
 	cmd             *exec.Cmd
 	conn            *jsonrpc2.Conn
 	root, workspace string
@@ -233,6 +234,9 @@ func (c *client) close() {
 	}
 	_ = c.conn.Close()
 	_ = c.cmd.Wait()
+	if c.release != nil {
+		c.release()
+	}
 	// Close the kill gate as soon as Wait returns. A no-op wins against
 	// a delayed callback, or waits for a kill already in progress.
 	c.killOnce.Do(func() {})

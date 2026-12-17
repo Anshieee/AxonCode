@@ -237,3 +237,21 @@ func lspProjects(ctx context.Context, path string, max int) ToolResult {
 	}
 	return ToolResult{Success: true, Output: result}
 }
+
+// ManageLSP uses the same process isolation as doctor, without opening a project.
+func ManageLSP(ctx context.Context, mode SandboxMode, a lsp.Action) (string, error) {
+	if mode == SandboxDocker || CurrentSandboxMode() == SandboxDocker || os.Getenv("AXONCODE_LSP") == "off" {
+		return "", errors.New("Docker 或 AXONCODE_LSP=off 已禁用 LSP")
+	}
+	if mode != SandboxOff {
+		mode = SandboxNative
+	}
+	m := lsp.New("", func(root, exe string, args ...string) *exec.Cmd {
+		cmd := lspCommand(mode, root, exe, args...)
+		setPgid(cmd)
+		return cmd
+	})
+	defer m.Close()
+	m.KillTree = killProc
+	return m.Apply(ctx, a)
+}

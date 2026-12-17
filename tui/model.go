@@ -118,8 +118,12 @@ func normalizeNewlines(s string) string {
 }
 
 type model struct {
-	width  int
-	height int
+	lspMenu   *app.LSPMenu
+	lspCancel context.CancelFunc
+	lspResult string
+	lspOffset int
+	width     int
+	height    int
 
 	chatViewport viewport.Model
 	chatContent  *chatLog
@@ -833,7 +837,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseWheelMsg:
 		// modal 期间忽略
-		if m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
+		if m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
 			return m, nil
 		}
 		// 滚轮:按鼠标所在区域分流——输入区翻多行输入,历史区翻对话;顺便取消选区。
@@ -859,7 +863,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, c
 
 	case tea.MouseClickMsg:
-		if m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
+		if m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
 			return m, nil
 		}
 		if msg.Button != tea.MouseLeft {
@@ -919,7 +923,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseMotionMsg:
-		if m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
+		if m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
 			return m, nil
 		}
 		if msg.Button != tea.MouseLeft {
@@ -974,7 +978,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseReleaseMsg:
-		if m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
+		if m.lspMenu != nil || m.showSetup || m.showLangModal || m.showWorkingModeModal || m.showModelModal || m.showSandboxModal || m.showReasoningModal || m.showSessionList || m.showProviderModal {
 			return m, nil
 		}
 		if msg.Button != tea.MouseLeft {
@@ -1012,6 +1016,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
+		if m.lspMenu != nil {
+			return m, nil
+		}
 		// 配置 modal 期间:模型选择器打开时转给筛选框;custom 表单转给焦点字段(context_window 与获取按钮忽略粘贴)
 		if m.showSetup {
 			if m.setupModelPickerOpen {
@@ -1091,7 +1098,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.insertPastedText(msg.Content)
 
+	case lspFinished:
+		m.lspCancel()
+		m.lspCancel = nil
+		m.lspMenu = app.NewLSPMenu()
+		m.lspOffset = 0
+		m.lspResult = string(msg)
+		return m, nil
 	case tea.KeyPressMsg:
+		if m.lspMenu != nil {
+			return m.lspKey(msg.String())
+		}
 		// 配置 modal 处于活动状态时,按键全部在这里处理,绕过主界面。两步:选供应商 / 填配置。
 		if m.showSetup {
 			switch msg.String() {
@@ -2742,6 +2759,11 @@ func (m *model) handleSlashCommand(input string) tea.Cmd {
 			}
 			return nil
 		}
+	}
+	if cmd == "/lsp" {
+		m.lspMenu = app.NewLSPMenu()
+		m.lspResult = ""
+		return nil
 	}
 	if strings.HasPrefix(cmd, "/model") { // 带参数,单独解析
 		return m.handleModelCommand(cmd)
