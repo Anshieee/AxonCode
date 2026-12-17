@@ -246,13 +246,14 @@ func (c *client) close() {
 	}
 }
 
-func (c *client) query(ctx context.Context, lang, path, text string, pos position, op string) ([]Item, error) {
+// syncDocument starts one document version. Keep its push subscription alive
+// until the caller finishes reading diagnostics for this snapshot.
+func (c *client) syncDocument(ctx context.Context, lang, path, text string, diagnostics bool) error {
 	var err error
 	uri := fileURI(path)
-	doc := object{"uri": uri}
 	if c.uri != "" && c.uri != uri {
 		if err := c.conn.Notify(ctx, "textDocument/didClose", object{"textDocument": object{"uri": c.uri}}); err != nil {
-			return nil, err
+			return err
 		}
 		c.uri = ""
 	}
@@ -264,12 +265,11 @@ func (c *client) query(ctx context.Context, lang, path, text string, pos positio
 	if runtime.GOOS == "windows" {
 		key = strings.ToLower(key)
 	}
-	if op == "diagnostics" && !c.pull {
+	if diagnostics && !c.pull {
 		c.mu.Lock()
 		c.firstOpen = !c.opened[key]
 		c.pending, c.expected, c.updates = path, c.version, make(chan []diagnostic, 1)
 		c.mu.Unlock()
-		defer func() { c.mu.Lock(); c.updates = nil; c.mu.Unlock() }()
 	}
 	c.opened[key] = true
 	if c.uri == "" {
@@ -282,9 +282,26 @@ func (c *client) query(ctx context.Context, lang, path, text string, pos positio
 		})
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	c.uri = uri
+	return nil
+}
+
+func (c *client) stopUpdates() {
+	c.mu.Lock()
+	c.updates = nil
+	c.mu.Unlock()
+}
+
+func (c *client) query(ctx context.Context, lang, path, text string, pos position, op string) ([]Item, error) {
+	if op == "diagnostics" && !c.pull {
+		defer c.stopUpdates()
+	}
+	if err := c.syncDocument(ctx, lang, path, text, op == "diagnostics"); err != nil {
+		return nil, err
+	}
+	doc := object{"uri": c.uri}
 	if op == "diagnostics" {
 		return c.diagnostics(ctx, path, doc)
 	}
@@ -295,7 +312,7 @@ func (c *client) query(ctx context.Context, lang, path, text string, pos positio
 		params["context"] = object{"includeDeclaration": false}
 	}
 	var raw json.RawMessage
-	if err = c.call(ctx, method, params, &raw); err != nil {
+	if err := c.call(ctx, method, params, &raw); err != nil {
 		return nil, err
 	}
 	return locations(c.workspace, raw)

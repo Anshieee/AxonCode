@@ -168,6 +168,8 @@ OCR은 PaddleOCR로 이미지의 텍스트를 추출합니다. 처음 사용할 
 
 ## 개발
 
+PR에서는 IDE나 언어 서버 없이 `go test -short ./...`를 오프라인으로 실행합니다. [LSP 실행 테스트](.github/workflows/lsp.yml)를 수동으로 시작하면 Linux amd64, Windows amd64, macOS arm64에서 Go, Java, TypeScript를 검증합니다. Linux amd64에서는 Rust, C, C++, C#도 검증합니다. 필수 테스트가 누락되거나 건너뛰면 실패로 처리하며 크로스 빌드 결과는 별도로 보고합니다.
+
 ```bash
 go test ./...
 ```

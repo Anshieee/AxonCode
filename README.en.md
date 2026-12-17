@@ -176,6 +176,8 @@ To uninstall, remove the executable. To also remove configuration and history, b
 
 ## Development
 
+PRs run `go test -short ./...` offline without an IDE or language servers. Run the [LSP runtime matrix](.github/workflows/lsp.yml) manually for Go, Java and TypeScript on Linux amd64, Windows amd64 and macOS arm64. Linux amd64 also covers Rust, C, C++ and C#. Missing or skipped cases fail the run. Cross-builds are reported separately.
+
 ```bash
 go test ./...
 ```
