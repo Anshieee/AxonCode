@@ -1,0 +1,83 @@
+# 开发、测试与发布指南
+
+## 目录结构
+
+| 目录 | 职责 |
+| --- | --- |
+| `agent/` | 模型交互、工具循环、本地路由和任务调度 |
+| `app/`、`cli/`、`tui/`、`web/` | 应用核心及终端 / Web / CLI 入口 |
+| `tools/`、`codegraph/`、`ocr/` | 工具集、代码图谱及本地 PaddleOCR |
+| `internal/lsp/` | LSP 发现、按需安装、版本托管与进程池 |
+| `config/`、`session/` | 模型配置与会话持久化 |
+| `mcp/`、`skill/`、`workflow/` | MCP、技能与 JavaScript 工作流 |
+
+## 条件编译
+
+默认构建同时包含终端和 Web 入口，也可以按需裁剪：
+
+```bash
+go build -tags no_tui .   # 排除终端界面
+go build -tags no_web .   # 排除 Web 界面
+```
+
+## 提交前验证
+
+在仓库根目录运行以下命令。基础测试使用本地模拟服务，无需 API Key、IDE 或语言服务器：
+
+```bash
+gofmt -l .
+go mod verify
+go vet ./...
+go build ./...
+go test -short -count=1 -timeout 5m ./...
+```
+
+`gofmt -l` 应无输出（可用 `gofmt -w <文件>` 格式化）。在 Linux 上可进一步运行竞态检测与覆盖率（需启用 CGO 并安装 C 编译器）：
+
+```bash
+GORACE=atexit_sleep_ms=0 go test -race -short -count=1 -timeout 10m ./...
+go test -short -coverprofile=coverage.out ./...
+go tool cover -html=coverage.out
+```
+
+- 去掉 `-short` 可运行本机模型和真实 LSP 集成测试（可能下载模型），加 `-v` 查看跳过原因。
+- 真实 API 测试需单独启用：配置模型后设置 `AXON_LIVE_GOAL=1`，运行 `go test -v ./app -run TestLiveGoal`（会消耗模型额度）。
+
+## 持续集成（CI）
+
+- [CI](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml) 在分支推送和 PR 事件时自动运行；仅修改根目录 README、文档目录 Markdown 或 Issue 模板时只运行范围判断和汇总（内嵌 Skill 变更仍执行完整检查）。
+
+| 检查项 | 范围 |
+| --- | --- |
+| 原生测试与构建 | Linux、Windows、macOS 执行静态分析、基础测试、完整版及纯 `exec` 构建（Linux 另测 `no_tui` / `no_web`） |
+| Linux 专项 | 格式校验、依赖校验、竞态检测、覆盖率 |
+| 交叉编译 | 关闭 CGO，验证 Linux / Windows / macOS 的 amd64 与 arm64 编译链接 |
+
+### 真实 LSP 运行时矩阵
+
+在 GitHub Actions 手动运行 [LSP runtime matrix](../.github/workflows/lsp.yml) 可验证真实语言服务器：
+
+- **Go / Java / TypeScript**：Linux amd64、Windows amd64、macOS arm64。
+- **Rust / C / C++ / C#**：Linux amd64（C# 使用 `.NET SDK 8.0.408`）。
+- 每项使用错误代码和正确代码分别验证诊断；服务缺失或跳过均视为失败。
+
+本地单项复现（Bash）：
+
+```bash
+AXON_TEST_LSP_MATRIX=go go test -count=1 -v -run '^TestLSPMatrix$' ./internal/lsp
+```
+
+可选值：`go`、`java`、`typescript`、`rust`、`c`、`cpp`、`csharp`。
+
+## 发布版本
+
+- 预览验证：在 [Actions → release](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/release.yml) 手动触发 **Run workflow**，下载 `axoncode-preview` 试用（不会创建 Release）。
+- 正式发布（以 `v0.2.0` 为例）：
+
+```bash
+git push origin main
+git tag -a v0.2.0 -m "AxonCode v0.2.0"
+git push origin v0.2.0
+```
+
+推送标签后会复用 Linux / Windows / macOS 原生检查，通过后由 GoReleaser 自动发布 6 个平台压缩包与 `checksums.txt`。预发布标签（如 `v0.2.0-rc.1`）不会被默认安装器拉取，可通过 `bash scripts/install.sh --version v0.2.0-rc.1` 或 `.\scripts\install.ps1 -Version v0.2.0-rc.1` 指定安装。
