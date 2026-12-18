@@ -9,6 +9,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestBatchUpdateWindowsVolumeCapabilities(t *testing.T) {
+	// 无持久 ACL 和命名流的卷不应调用这两个 API。其他卷的查询失败必须阻止提交。
+	for _, flags := range []uint32{0, windows.FILE_NAMED_STREAMS, windows.FILE_PERSISTENT_ACLS, windows.FILE_NAMED_STREAMS | windows.FILE_PERSISTENT_ACLS} {
+		err := checkBatchVolume(0, 0, flags)
+		if (err == nil) != (flags == 0) {
+			t.Fatalf("flags=%x: %v", flags, err)
+		}
+	}
+}
+
 func TestBatchUpdateWindowsADS(t *testing.T) {
 	path := batchFixture(t, "old")
 	stream := path + ":axon-test"

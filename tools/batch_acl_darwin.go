@@ -40,7 +40,7 @@ var darwinACL = sync.OnceValues(func() (func(int) error, error) {
 	}, nil
 })
 
-func checkBatchACL(f *os.File, temp string) error {
+func checkBatchACL(f, temp *os.File) error {
 	check, err := darwinACL()
 	if err != nil {
 		return err
@@ -48,10 +48,5 @@ func checkBatchACL(f *os.File, temp string) error {
 	if err = check(int(f.Fd())); err != nil {
 		return err
 	}
-	dst, _, err := openBatchFile(temp, os.O_RDONLY)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	return check(int(dst.Fd()))
+	return check(int(temp.Fd()))
 }

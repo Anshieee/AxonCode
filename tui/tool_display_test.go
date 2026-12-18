@@ -9,6 +9,10 @@ import (
 	"testing"
 )
 
+func formatUpdatePreview(argsJSON string) string {
+	return formatToolCallLine("Update", argsJSON)
+}
+
 // updatePreviewArgs 用 json.Marshal 构造 Update 工具的 args,
 // 由标准库自动转义路径里的反斜杠,避免 Windows 上手写 JSON 因 \U/\s 非法转义导致 json.Unmarshal 失败。
 func updatePreviewArgs(path, oldS, newS string) string {
@@ -45,6 +49,26 @@ func TestBatchUpdatePreviewMissingFile(t *testing.T) {
 	}
 	if out := formatUpdatePreview(string(raw)); !strings.Contains(out, "2 - second") {
 		t.Fatal(out)
+	}
+}
+
+func TestBatchUpdateHistorySnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history")
+	raw, err := json.Marshal(map[string]any{"path": path, "dry_run": true, "edits": []any{map[string]string{"old_string": "target", "new_string": "changed"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preview toolPreview
+	for _, text := range []string{"a\ntarget", "a\nb\ntarget"} {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := preview.callLine("Update", string(raw)); !strings.Contains(got, "2 - target") {
+			t.Fatal(got)
+		}
+	}
+	if got := formatToolCallLine("Update", string(raw)); !strings.Contains(got, "3 - target") {
+		t.Fatal(got)
 	}
 }
 

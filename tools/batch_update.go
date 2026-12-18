@@ -212,14 +212,16 @@ func commitBatch(path string, info os.FileInfo, original []byte, updated string)
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	_, err = tmp.WriteString(updated)
-	if err == nil {
-		err = tmp.Chmod(info.Mode().Perm())
+	closed := false
+	defer func() {
+		if !closed {
+			tmp.Close()
+		}
+	}()
+	if _, err = tmp.WriteString(updated); err != nil {
+		return err
 	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	if err = tmp.Chmod(info.Mode().Perm()); err != nil {
 		return err
 	}
 
@@ -239,7 +241,7 @@ func commitBatch(path string, info os.FileInfo, original []byte, updated string)
 		f.Close()
 		return fmt.Errorf("文件已替换，请重新读取")
 	}
-	err = verifyBatch(f, info, original, tmp.Name())
+	err = verifyBatch(f, info, original, tmp)
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -247,10 +249,26 @@ func commitBatch(path string, info os.FileInfo, original []byte, updated string)
 	if closeErr != nil {
 		return closeErr
 	}
+	// 关闭前确认即将重命名的路径仍指向刚才验证过的临时文件。
+	candidate, err := tmp.Stat()
+	if err != nil {
+		return err
+	}
+	named, err := os.Lstat(tmp.Name())
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(candidate, named) {
+		return fmt.Errorf("临时文件已替换")
+	}
+	closed = true
+	if err := tmp.Close(); err != nil {
+		return err
+	}
 	return os.Rename(tmp.Name(), path)
 }
 
-func verifyBatch(f *os.File, info os.FileInfo, original []byte, temp string) error {
+func verifyBatch(f *os.File, info os.FileInfo, original []byte, temp *os.File) error {
 	latest, err := io.ReadAll(f)
 	if err != nil {
 		return err

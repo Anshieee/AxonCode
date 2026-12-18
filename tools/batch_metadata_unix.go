@@ -19,7 +19,7 @@ func checkBatchAttributes(os.FileInfo) error { return nil }
 
 // Linux POSIX ACL 通过扩展属性暴露。macOS 的独立 ACL 另行检查。
 // 不向新内容移植来源文件的扩展属性（可能含 capabilities 或签名）。
-func checkBatchMetadata(f *os.File, temp string) error {
+func checkBatchMetadata(f, temp *os.File) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
@@ -31,7 +31,7 @@ func checkBatchMetadata(f *os.File, temp string) error {
 	if err := checkBatchACL(f, temp); err != nil {
 		return err
 	}
-	replacement, err := os.Stat(temp)
+	replacement, err := temp.Stat()
 	if err != nil {
 		return err
 	}
@@ -49,7 +49,8 @@ func checkBatchMetadata(f *os.File, temp string) error {
 	if err != nil {
 		return err
 	}
-	m, err := unix.Listxattr(temp, nil)
+	tempFD := int(temp.Fd())
+	m, err := unix.Flistxattr(tempFD, nil)
 	if err != nil {
 		return err
 	}
@@ -82,7 +83,7 @@ func checkBatchMetadata(f *os.File, temp string) error {
 		if err != nil {
 			return err
 		}
-		nb, err := unix.Getxattr(temp, name, b)
+		nb, err := unix.Fgetxattr(tempFD, name, b)
 		if err != nil || na != size || nb != size || !bytes.Equal(a, b) {
 			return fmt.Errorf("无法保留原文件扩展属性 %q", name)
 		}

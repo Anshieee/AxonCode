@@ -1,10 +1,31 @@
 package tools
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 )
+
+func TestBatchUpdateDarwinPlainACL(t *testing.T) {
+	path := batchFixture(t, "old")
+	src, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	temp, err := os.CreateTemp(t.TempDir(), "candidate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer temp.Close()
+	if err = temp.Chmod(0200); err != nil {
+		t.Fatal(err)
+	}
+	if err = checkBatchACL(src, temp); err != nil {
+		t.Fatalf("ordinary file and write-only candidate: %v", err)
+	}
+}
 
 func TestBatchUpdateDarwinACL(t *testing.T) {
 	path := batchFixture(t, "old")
