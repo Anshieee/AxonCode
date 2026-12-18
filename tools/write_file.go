@@ -68,6 +68,7 @@ func WriteFile(args map[string]any) ToolResult {
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 		return ToolResult{Output: fmt.Sprintf("创建父目录失败: %v", err), Success: false}
 	}
+	defer lockUpdate(absPath)()
 	if err := os.WriteFile(absPath, []byte(content), 0o644); err != nil {
 		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err), Success: false}
 	}

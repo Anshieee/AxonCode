@@ -228,7 +228,8 @@ var Tools = []Tool{
 			"old_string 必须与文件内容逐字符一致(含缩进 Tab/空格、空行)。\n" +
 			"从 Read 输出复制 old_string 时,只复制「│」之后的内容,不包含行号前缀。\n" +
 			"选取 3-5 行上下文确保唯一性。若 old_string 出现多次且只想替换一处,加更多上下文让其唯一;\n" +
-			"replace_all=true 可替换全部出现。\n\n" +
+			"replace_all=true 可替换全部出现。\n" +
+			"同一文件多处修改请用 path + edits 数组，每项仅含 old_string 和 new_string。所有项须在原文精确唯一匹配且互不重叠，整批一次提交。批量模式仅统一换行，不做空白、缩进或转义容错。可用 dry_run=true 仅预览合并 Diff。\n\n" +
 			"注意: old_string/new_string 中若有双引号必须转义为 \\\"。",
 		Parameters: ToolParam{
 			Type: "object",
@@ -237,8 +238,14 @@ var Tools = []Tool{
 				"old_string":  {Type: "string", Description: "要替换的精确文本,需逐字符匹配"},
 				"new_string":  {Type: "string", Description: "替换后的文本"},
 				"replace_all": {Type: "boolean", Description: "替换所有匹配项,默认 false"},
+				"dry_run":     {Type: "boolean", Description: "仅限 edits，预览而不写入"},
+				"edits": {Type: "array", Description: "单文件批量替换，不能与顶层单项替换参数混用", Items: map[string]any{
+					"type": "object", "additionalProperties": false,
+					"properties": map[string]PropDef{"old_string": {Type: "string"}, "new_string": {Type: "string"}},
+					"required":   []string{"old_string", "new_string"},
+				}},
 			},
-			Required: []string{"path", "old_string", "new_string"},
+			Required: []string{"path"},
 		},
 		Executor: EditFile,
 		ReadOnly: false,

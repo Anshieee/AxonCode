@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -112,7 +113,33 @@ func sandboxCmd(command, cwd string) (*exec.Cmd, error) {
 // 按平台分文件实现(shell_windows.go / shell_other.go):Windows 需绕过 Go 的参数转义(见 issue #171),
 // 用到只在 windows 构建下存在的 syscall.SysProcAttr.CmdLine,故不能写在本跨平台文件里。
 
-// confineToWorkspace 把 path 解析为绝对路径,并要求它落在 workspace 内,否则拒绝。
+// Write 可以新建多级目录。只拼回不存在的路径分量；遇到悬空链接时
+// 必须拒绝，否则 Write 可能跟随该链接在工作区外创建文件。
+// 此处不固定父目录句柄，无法防止外部进程在解析与写入之间替换目录。
+func physicalWritePath(abs string) (string, error) {
+	parent := abs
+	for {
+		_, err := os.Lstat(parent)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) || filepath.Dir(parent) == parent {
+			return "", err
+		}
+		parent = filepath.Dir(parent)
+	}
+	real, err := physicalExistingPath(parent)
+	if err != nil {
+		return "", err
+	}
+	suffix, err := filepath.Rel(parent, abs)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(real, suffix), nil
+}
+
+// confineToWorkspace 用物理路径检查归属，并将同一路径交给文件锁和实际读写。
 // 这是 axoncode 写文件工具(Write/Edit)能"真正强制"的边界:落盘由 axoncode 自己在 Go 里做,
 // 不像 Bash 命令只能看字符串。两种沙箱模式下都生效(文件工具始终写宿主,理应锁在 workspace)。
 // workspace 未注入时(启动时必注入,极少触发)退化为放行,不阻断正常使用。
@@ -121,18 +148,23 @@ func confineToWorkspace(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("路径错误: %v", err)
 	}
-	if CurrentSandboxMode() == SandboxOff {
-		return abs, nil // off:沙箱完全关闭,Write/Edit 不限制 workspace
+	target, err := physicalWritePath(abs)
+	if err != nil {
+		return "", err
 	}
 	ws := sbWorkspace.Load()
-	if ws == "" {
-		return abs, nil
+	if CurrentSandboxMode() == SandboxOff || ws == "" {
+		return target, nil
 	}
-	rel, err := filepath.Rel(ws, abs)
+	root, err := physicalExistingPath(ws)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(root, target)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("拒绝写入 workspace 外的文件:%s(沙箱只允许修改 workspace 内的文件)", abs)
 	}
-	return abs, nil
+	return target, nil
 }
 
 // nativePolicyCheck 跑 native 黑名单。命中返回原因;否则放行。

@@ -2700,6 +2700,7 @@ func chatDisplayText(msg agent.ChatMessage) string {
 }
 
 func rebuildChatFromHistory(cl *chatLog, history []agent.ChatMessage) {
+	var preview toolPreview
 	for _, msg := range history {
 		switch msg.Role {
 		case "user":
@@ -2716,7 +2717,7 @@ func rebuildChatFromHistory(cl *chatLog, history []agent.ChatMessage) {
 				if tc.Function.Name == "Todo" {
 					continue // Todo 不留 chat 行(同运行时),清单由 live overlay 渲染
 				}
-				line := formatToolCallLine(tc.Function.Name, tc.Function.Arguments)
+				line := preview.callLine(tc.Function.Name, tc.Function.Arguments)
 				if cl.LastKind() == kindTools {
 					if !cl.EndsWithNewline() {
 						cl.Append("\n")

@@ -16,8 +16,30 @@ import (
 // 单行参数截断阈值 80 字符,避免长 prompt/正则把整行撑爆。
 // 不带图标:emoji 在不同终端宽度不一致会把右栏分割线推偏,纯文字最稳。
 func formatToolCallLine(name, argsJSON string) string {
+	var preview toolPreview
+	return preview.callLine(name, argsJSON)
+}
+
+// 重建一次历史记录时只缓存最近一个文件。实时调用和下次重建均重新读取。
+type toolPreview struct {
+	path, snapshot string
+}
+
+func (p *toolPreview) batchContent(path string) string {
+	if path != p.path {
+		p.path, p.snapshot = path, ""
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			if data, err := os.ReadFile(path); err == nil {
+				p.snapshot = strings.ReplaceAll(string(data), "\r\n", "\n")
+			}
+		}
+	}
+	return p.snapshot
+}
+
+func (p *toolPreview) callLine(name, argsJSON string) string {
 	if name == "Update" {
-		return formatUpdatePreview(argsJSON)
+		return p.update(argsJSON)
 	}
 	arg := extractMainArg(name, argsJSON)
 	if arg == "" {
@@ -29,7 +51,7 @@ func formatToolCallLine(name, argsJSON string) string {
 	return name + " (" + arg + ")"
 }
 
-// formatUpdatePreview 把 Update 工具的 path / old_string / new_string 渲染成 patch 预览。
+// update 把 Update 工具的 path / old_string / new_string 渲染成 patch 预览。
 //
 // 输出形如:
 //
@@ -46,7 +68,7 @@ func formatToolCallLine(name, argsJSON string) string {
 // 长 / 多行的 old/new 各自截断到 updatePreviewMaxLines 行,行宽超过 updatePreviewMaxWidth
 // 时尾部截断 + "...";剩余行数追加 "... (N more lines)" 提示。
 // args 解析失败时退化为 "Update" 单行,不抛错。
-func formatUpdatePreview(argsJSON string) string {
+func (p *toolPreview) update(argsJSON string) string {
 	header := "Update"
 	if argsJSON == "" || argsJSON == "null" {
 		return header
@@ -57,6 +79,33 @@ func formatUpdatePreview(argsJSON string) string {
 	}
 	if path := strVal(args["path"]); path != "" {
 		header += " (" + path + ")"
+	}
+	if items, ok := args["edits"].([]any); ok {
+		path := strVal(args["path"])
+		var sb strings.Builder
+		sb.WriteString(header)
+		if args["dry_run"] == true {
+			sb.WriteString(" (预览)")
+		}
+		sb.WriteString("\n\n~~~diff\n")
+		for i, item := range items {
+			pair, _ := item.(map[string]any)
+			old, _ := pair["old_string"].(string)
+			newText, _ := pair["new_string"].(string)
+			line, cached := tools.RecordedEditLine(path, old)
+			if !cached || args["dry_run"] == true {
+				if current := tools.LocateBatchEditLine(p.batchContent(path), old); current > 0 {
+					line = current
+				}
+			}
+			old = strings.ReplaceAll(old, "\r\n", "\n")
+			newText = strings.ReplaceAll(newText, "\r\n", "\n")
+			sb.WriteString("@@ edits[" + itoa(i) + "] @@\n")
+			writeDiffBlock(&sb, old, "-", line)
+			writeDiffBlock(&sb, newText, "+", line)
+		}
+		sb.WriteString("~~~")
+		return sb.String()
 	}
 	oldS, _ := args["old_string"].(string)
 	newS, _ := args["new_string"].(string)
