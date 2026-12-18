@@ -1683,6 +1683,10 @@ var fileToolNames = map[string]bool{"Read": true, "Write": true, "Update": true}
 // "path 参数为空"失败、再重试才成。此时用 lastFile 兜底回填 path —— 只对 Update 生效
 // (它带 old_string,补错文件会因匹配不到而安全失败;Write 是创建/覆盖,绝不猜路径)。
 func executeTool(ctx context.Context, tc ToolCall, mode AgentMode, lastFile *string) tools.ToolResult {
+	return executeToolWithDiagnostics(ctx, tc, mode, lastFile, tools.EditDiagnostics)
+}
+
+func executeToolWithDiagnostics(ctx context.Context, tc ToolCall, mode AgentMode, lastFile *string, diagnose func(context.Context, string) string) tools.ToolResult {
 	t := tools.Find(tc.Function.Name)
 	if t == nil {
 		return tools.ToolResult{
@@ -1732,9 +1736,10 @@ func executeTool(ctx context.Context, tc ToolCall, mode AgentMode, lastFile *str
 	// 唯一收口:所有真正执行的工具(Read/Bash/Grep/WebFetch/MCP 等,主 agent / 子 agent / Explore 都走这里)
 	// 的返回值在进会话历史前统一限幅,防止单条超大结果撑爆上下文(issue #135)。
 	res := runExecutorGuarded(ctx, t, args)
-	if res.Success && (t.Name == "Write" || t.Name == "Update") {
+	preview, _ := args["dry_run"].(bool)
+	if res.Success && (t.Name == "Write" || (t.Name == "Update" && !preview)) {
 		path, _ := args["path"].(string)
-		res.Output += tools.EditDiagnostics(ctx, path)
+		res.Output += diagnose(ctx, path)
 	}
 	res.Output = clampToolOutput(t.Name, res.Output)
 	return res

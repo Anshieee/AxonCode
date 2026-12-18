@@ -58,6 +58,25 @@ func formatUpdatePreview(argsJSON string) string {
 	if path := strVal(args["path"]); path != "" {
 		header += " (" + path + ")"
 	}
+	if items, ok := args["edits"].([]any); ok {
+		var sb strings.Builder
+		sb.WriteString(header)
+		if args["dry_run"] == true {
+			sb.WriteString(" (预览)")
+		}
+		sb.WriteString("\n\n~~~diff\n")
+		for i, item := range items {
+			pair, _ := item.(map[string]any)
+			old, _ := pair["old_string"].(string)
+			newText, _ := pair["new_string"].(string)
+			line, _ := tools.RecordedEditLine(strVal(args["path"]), old)
+			sb.WriteString("@@ edits[" + itoa(i) + "] @@\n")
+			writeDiffBlock(&sb, old, "-", line)
+			writeDiffBlock(&sb, newText, "+", line)
+		}
+		sb.WriteString("~~~")
+		return sb.String()
+	}
 	oldS, _ := args["old_string"].(string)
 	newS, _ := args["new_string"].(string)
 	if oldS == "" && newS == "" {

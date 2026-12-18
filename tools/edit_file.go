@@ -41,8 +41,17 @@ func EditFile(args map[string]any) ToolResult {
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
 	}
+	if _, ok := args["edits"]; ok {
+		return batchUpdate(path, args)
+	}
+	if _, ok := args["dry_run"]; ok {
+		return ToolResult{Output: "错误: dry_run 仅用于 edits"}
+	}
 	oldStr, _ := args["old_string"].(string)
-	newStr, _ := args["new_string"].(string)
+	newStr, ok := args["new_string"].(string)
+	if !ok {
+		return ToolResult{Output: "错误: 请提供字符串 new_string，删除时传空字符串"}
+	}
 	if oldStr == "" {
 		return ToolResult{Output: "错误: old_string 不能为空", Success: false}
 	}
@@ -55,6 +64,7 @@ func EditFile(args map[string]any) ToolResult {
 	if err != nil {
 		return ToolResult{Output: err.Error(), Success: false}
 	}
+	defer lockUpdate(absPath)()
 	data, err := os.ReadFile(absPath)
 	if err != nil {
 		return ToolResult{Output: fmt.Sprintf("读取失败: %v", err), Success: false}

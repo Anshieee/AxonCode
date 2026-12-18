@@ -22,6 +22,15 @@ func updatePreviewArgs(path, oldS, newS string) string {
 	return string(b)
 }
 
+func TestBatchUpdatePreview(t *testing.T) {
+	got := formatUpdatePreview(`{"path":"demo","dry_run":true,"edits":[{"old_string":"one","new_string":"1"},{"old_string":"two","new_string":""}]}`)
+	for _, want := range []string{"Update (demo) (预览)", "edits[0]", "- one", "+ 1", "edits[1]", "- two"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %s", want, got)
+		}
+	}
+}
+
 // TestUpdatePreviewLineNumbers 字符串模式 + 文件可读:locateLineInFile 反推出行号,
 // old/new 块都带行号。
 func TestUpdatePreviewLineNumbers(t *testing.T) {
