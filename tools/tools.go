@@ -229,7 +229,7 @@ var Tools = []Tool{
 			"从 Read 输出复制 old_string 时,只复制「│」之后的内容,不包含行号前缀。\n" +
 			"选取 3-5 行上下文确保唯一性。若 old_string 出现多次且只想替换一处,加更多上下文让其唯一;\n" +
 			"replace_all=true 可替换全部出现。\n" +
-			"同一文件多处修改请用 path + edits 数组，每项仅含 old_string 和 new_string。所有项须在原文精确唯一匹配且互不重叠，整批一次提交。可用 dry_run=true 仅预览合并 Diff。\n\n" +
+			"同一文件多处修改请用 path + edits 数组，每项仅含 old_string 和 new_string。所有项须在原文精确唯一匹配且互不重叠，整批一次提交。批量模式仅统一换行，不做空白、缩进或转义容错。可用 dry_run=true 仅预览合并 Diff。\n\n" +
 			"注意: old_string/new_string 中若有双引号必须转义为 \\\"。",
 		Parameters: ToolParam{
 			Type: "object",

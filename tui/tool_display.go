@@ -59,6 +59,9 @@ func formatUpdatePreview(argsJSON string) string {
 		header += " (" + path + ")"
 	}
 	if items, ok := args["edits"].([]any); ok {
+		path := strVal(args["path"])
+		var snapshot string
+		loaded := false
 		var sb strings.Builder
 		sb.WriteString(header)
 		if args["dry_run"] == true {
@@ -69,7 +72,20 @@ func formatUpdatePreview(argsJSON string) string {
 			pair, _ := item.(map[string]any)
 			old, _ := pair["old_string"].(string)
 			newText, _ := pair["new_string"].(string)
-			line, _ := tools.RecordedEditLine(strVal(args["path"]), old)
+			line, cached := tools.RecordedEditLine(path, old)
+			if !cached || args["dry_run"] == true {
+				if !loaded {
+					if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+						if data, err := os.ReadFile(path); err == nil {
+							snapshot = strings.ReplaceAll(string(data), "\r\n", "\n")
+						}
+					}
+					loaded = true
+				}
+				line = tools.LocateBatchEditLine(snapshot, old)
+			}
+			old = strings.ReplaceAll(old, "\r\n", "\n")
+			newText = strings.ReplaceAll(newText, "\r\n", "\n")
 			sb.WriteString("@@ edits[" + itoa(i) + "] @@\n")
 			writeDiffBlock(&sb, old, "-", line)
 			writeDiffBlock(&sb, newText, "+", line)

@@ -22,6 +22,28 @@ func updatePreviewArgs(path, oldS, newS string) string {
 	return string(b)
 }
 
+func TestBatchUpdatePreviewLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample")
+	if err := os.WriteFile(path, []byte("top\r\none\r\ntwo\r\nthree"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []bool{true, false} {
+		raw, err := json.Marshal(map[string]any{"path": path, "dry_run": dry, "edits": []any{
+			map[string]string{"old_string": "three", "new_string": "3"},
+			map[string]string{"old_string": "one\r\ntwo", "new_string": "1\n2"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := formatUpdatePreview(string(raw))
+		for _, want := range []string{"4 - three", "2 - one\n3 - two", "2 + 1\n3 + 2"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("dry_run=%v: missing %q in %s", dry, want, out)
+			}
+		}
+	}
+}
+
 func TestBatchUpdatePreview(t *testing.T) {
 	got := formatUpdatePreview(`{"path":"demo","dry_run":true,"edits":[{"old_string":"one","new_string":"1"},{"old_string":"two","new_string":""}]}`)
 	for _, want := range []string{"Update (demo) (预览)", "edits[0]", "- one", "+ 1", "edits[1]", "- two"} {

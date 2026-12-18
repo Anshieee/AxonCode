@@ -2,7 +2,9 @@ package tools
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -69,6 +71,7 @@ func TestBatchUpdateRejectsWholeBatch(t *testing.T) {
 		{batchPair("abc", "x"), "重叠"},
 		{map[string]any{"old_string": "aaa"}, "new_string"},
 		{map[string]any{"old_string": "aaa", "new_string": "", "path": "other"}, "仅允许"},
+		{map[string]any{"old_string": "aaa", "new_string": "", "replace_all": false}, "仅允许"},
 	} {
 		r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("abc", "inserted"), tc.item}})
 		if r.Success || !strings.Contains(r.Output, "edits[1]") || !strings.Contains(r.Output, tc.reason) {
@@ -84,14 +87,14 @@ func TestBatchUpdateReadOnly(t *testing.T) {
 	}
 	defer os.Chmod(path, 0600)
 	r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("a", "b"), batchPair("c", "d")}})
-	if r.Success || !strings.Contains(r.Output, "写入失败") {
+	if r.Success || !strings.Contains(r.Output, "写入失败") || !strings.Contains(r.Output, path) || !strings.Contains(r.Output, "本批次未提交") {
 		t.Fatal(r.Output)
 	}
 	checkBatchFile(t, path, "abc")
 }
 func TestBatchUpdateConcurrentChange(t *testing.T) {
 	path := batchFixture(t, "old")
-	info, err := os.Stat(path)
+	info, _, err := batchSnapshot(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +109,7 @@ func TestBatchUpdateConcurrentChange(t *testing.T) {
 
 func TestBatchUpdateCompetingCommits(t *testing.T) {
 	path := batchFixture(t, "old")
-	info, err := os.Stat(path)
+	info, _, err := batchSnapshot(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,4 +128,150 @@ func TestBatchUpdateCompetingCommits(t *testing.T) {
 		t.Fatalf("expected one successful commit, got %q and %q", a, b)
 	}
 	checkBatchFile(t, path, a+b)
+}
+
+func TestBatchUpdateMixedEndings(t *testing.T) {
+	path := batchFixture(t, "a\n中\r\nb\nc\r\nd\n")
+	r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("b", "B\n2"), batchPair("c\nd", "D")}})
+	if !r.Success {
+		t.Fatal(r.Output)
+	}
+	checkBatchFile(t, path, "a\n中\r\nB\r\n2\nD\n")
+}
+
+func TestBatchUpdateNoNetChange(t *testing.T) {
+	path := batchFixture(t, "ab")
+	r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("a", ""), batchPair("b", "ab")}})
+	if r.Success || !strings.Contains(r.Output, "内容未变") {
+		t.Fatal(r.Output)
+	}
+	checkBatchFile(t, path, "ab")
+}
+
+func TestBatchUpdateExactOnly(t *testing.T) {
+	path := batchFixture(t, "\tfoo\nbar")
+	for _, old := range []string{"  foo", "foo\\nbar"} {
+		r := EditFile(map[string]any{"path": path, "edits": []any{batchPair(old, "X")}})
+		if r.Success || !strings.Contains(r.Output, "缩进") {
+			t.Fatal(r.Output)
+		}
+	}
+	checkBatchFile(t, path, "\tfoo\nbar")
+}
+
+func TestBatchUpdateSameContentReplacement(t *testing.T) {
+	path := batchFixture(t, "old")
+	info, _, err := batchSnapshot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path+".new", []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	if err = commitBatch(path, info, []byte("old"), "bad"); err == nil {
+		t.Fatal("accepted replaced file")
+	}
+	checkBatchFile(t, path, "old")
+}
+
+func TestBatchUpdateHardLink(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("platform metadata checks unavailable")
+	}
+	path := batchFixture(t, "old")
+	link := filepath.Join(t.TempDir(), "other")
+	if err := os.Link(path, link); err != nil {
+		t.Skip(err)
+	}
+	r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("old", "new")}})
+	if r.Success || !strings.Contains(r.Output, "硬链接") {
+		t.Fatal(r.Output)
+	}
+	checkBatchFile(t, path, "old")
+	checkBatchFile(t, link, "old")
+}
+
+func TestBatchUpdateTempPermission(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires unprivileged Unix user")
+	}
+	path := batchFixture(t, "old")
+	dir := filepath.Dir(path)
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("old", "new")}})
+	if r.Success || !strings.Contains(r.Output, "本批次未提交") {
+		t.Fatal(r.Output)
+	}
+	checkBatchFile(t, path, "old")
+}
+
+func batchDirectoryLink(t *testing.T, dir, link string) {
+	t.Helper()
+	if err := os.Symlink(dir, link); err != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		// Windows 未开开发者模式时使用无需管理员权限的目录联接。
+		cmd := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", link, dir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v", out, err)
+		}
+	}
+}
+
+func TestBatchUpdateLinkedWorkspace(t *testing.T) {
+	root := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "workspace")
+	batchDirectoryLink(t, root, alias)
+	defer sbWorkspace.Store(sbWorkspace.Load())
+	SetSandboxWorkspace(alias)
+	path := filepath.Join(alias, "nested", "demo")
+	real := filepath.Join(root, "nested", "demo")
+	if r := WriteFile(map[string]any{"path": path, "content": "abc"}); !r.Success {
+		t.Fatal(r.Output)
+	}
+	a, err := confineToWorkspace(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := confineToWorkspace(real)
+	if err != nil || a != b {
+		t.Fatalf("different lock paths %q %q: %v", a, b, err)
+	}
+	if r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("a", "A")}}); !r.Success {
+		t.Fatal(r.Output)
+	}
+
+	// 同一个片段只能被一个提交成功替换。
+	results := make(chan ToolResult, 2)
+	go func() { results <- EditFile(map[string]any{"path": path, "old_string": "Abc", "new_string": "single"}) }()
+	go func() { results <- EditFile(map[string]any{"path": real, "edits": []any{batchPair("Abc", "batch")}}) }()
+	first, second := <-results, <-results
+	if first.Success == second.Success {
+		t.Fatalf("%+v %+v", first, second)
+	}
+	data, err := os.ReadFile(real)
+	if err != nil || string(data) != "single" && string(data) != "batch" {
+		t.Fatalf("%q: %v", data, err)
+	}
+
+	outside := batchFixture(t, "old")
+	batchDirectoryLink(t, filepath.Dir(outside), filepath.Join(root, "escape"))
+	escape := filepath.Join(alias, "escape", filepath.Base(outside))
+	for _, r := range []ToolResult{
+		WriteFile(map[string]any{"path": escape, "content": "bad"}),
+		EditFile(map[string]any{"path": escape, "old_string": "old", "new_string": "bad"}),
+		EditFile(map[string]any{"path": escape, "edits": []any{batchPair("old", "bad")}}),
+	} {
+		if r.Success || !strings.Contains(r.Output, "workspace 外") {
+			t.Fatal(r.Output)
+		}
+	}
+	checkBatchFile(t, outside, "old")
 }
