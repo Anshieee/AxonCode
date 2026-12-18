@@ -123,29 +123,42 @@ func batchSnapshot(path string) (os.FileInfo, []byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("错误: 只能批量编辑普通文件")
 	}
-	f, err := os.Open(path)
+	f, info, err := openBatchFile(path, os.O_RDONLY)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer f.Close()
-	info, err = f.Stat()
-	if err != nil {
-		return nil, nil, err
-	}
 	data, err := io.ReadAll(f)
 	return info, data, err
 }
 
+// Lstat 仅用于快速拒绝。打开后以实际句柄为准，防止检查期间文件被替换。
+func openBatchFile(path string, flags int) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, flags|batchOpenFlags, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("错误: 只能批量编辑普通文件")
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
 // 将归一化后的边界映射回原始字节，只为替换文本采用 CRLF，保留其他行的换行。
 func applyBatchCRLF(raw string, edits []udiff.Edit) string {
-	pos, lf := 0, 0
+	pos, normalizedPos := 0, 0
 	advance := func(end int) {
-		for lf < end {
+		for normalizedPos < end {
 			if strings.HasPrefix(raw[pos:], "\r\n") {
 				pos++
 			}
 			pos++
-			lf++
+			normalizedPos++
 		}
 	}
 	var out strings.Builder
@@ -181,7 +194,7 @@ func LocateBatchEditLine(content, old string) int {
 }
 
 // 先在同目录完整写入，提交前重新核对文件身份、权限和原始字节。
-// 外部进程不受进程内锁约束，最后一次检查与 rename 之间仍有极短的竞争窗口。
+// 外部进程仍可能在最后检查与 rename 之间改变路径、内容、权限或其他元数据。
 func commitBatch(path string, info os.FileInfo, original []byte, updated string) error {
 	if info.Mode().Perm()&0222 == 0 {
 		return os.ErrPermission
@@ -190,6 +203,9 @@ func commitBatch(path string, info os.FileInfo, original []byte, updated string)
 	// 原文件的 setuid/setgid 权限直接赋给修改后的可执行内容。
 	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
 		return fmt.Errorf("文件含特殊权限位，无法安全替换")
+	}
+	if err := checkBatchAttributes(info); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".axon-update-*")
 	if err != nil {
@@ -215,27 +231,39 @@ func commitBatch(path string, info os.FileInfo, original []byte, updated string)
 	if !os.SameFile(info, current) || current.Mode() != info.Mode() {
 		return fmt.Errorf("文件或权限已变更，请重新读取")
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, opened, err := openBatchFile(path, os.O_RDWR)
 	if err != nil {
 		return err
 	}
-	if err := checkBatchMetadata(f, tmp.Name()); err != nil {
+	if !os.SameFile(info, opened) {
 		f.Close()
-		return err
+		return fmt.Errorf("文件已替换，请重新读取")
 	}
-	latest, err := io.ReadAll(f)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
+	err = verifyBatch(f, info, original, tmp.Name())
+	closeErr := f.Close()
 	if err != nil {
 		return err
 	}
-	current, err = os.Lstat(path)
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+func verifyBatch(f *os.File, info os.FileInfo, original []byte, temp string) error {
+	latest, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(f.Name())
 	if err != nil {
 		return err
 	}
 	if !os.SameFile(info, current) || current.Mode() != info.Mode() || !bytes.Equal(latest, original) {
 		return fmt.Errorf("文件内容已变更，请重新读取")
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := checkBatchAttributes(current); err != nil {
+		return err
+	}
+	return checkBatchMetadata(f, temp)
 }

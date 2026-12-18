@@ -115,6 +115,7 @@ func sandboxCmd(command, cwd string) (*exec.Cmd, error) {
 
 // Write 可以新建多级目录。只拼回不存在的路径分量；遇到悬空链接时
 // 必须拒绝，否则 Write 可能跟随该链接在工作区外创建文件。
+// 此处不固定父目录句柄，无法防止外部进程在解析与写入之间替换目录。
 func physicalWritePath(abs string) (string, error) {
 	parent := abs
 	for {

@@ -82,7 +82,9 @@ func formatUpdatePreview(argsJSON string) string {
 					}
 					loaded = true
 				}
-				line = tools.LocateBatchEditLine(snapshot, old)
+				if current := tools.LocateBatchEditLine(snapshot, old); current > 0 {
+					line = current
+				}
 			}
 			old = strings.ReplaceAll(old, "\r\n", "\n")
 			newText = strings.ReplaceAll(newText, "\r\n", "\n")

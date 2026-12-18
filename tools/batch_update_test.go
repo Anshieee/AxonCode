@@ -57,6 +57,37 @@ func TestBatchUpdateSnapshot(t *testing.T) {
 	}
 }
 
+func TestBatchUpdateRejectsDirectory(t *testing.T) {
+	path := t.TempDir()
+	if _, _, err := batchSnapshot(path); err == nil {
+		t.Fatal("accepted directory snapshot")
+	}
+	if f, _, err := openBatchFile(path, os.O_RDONLY); err == nil {
+		f.Close()
+		t.Fatal("accepted directory handle")
+	}
+}
+
+func TestBatchUpdateFileSymlink(t *testing.T) {
+	path := batchFixture(t, "old")
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(path, link); err != nil {
+		t.Skip(err)
+	}
+	for _, args := range []map[string]any{
+		{"path": link, "old_string": "old", "new_string": "single"},
+		{"path": link, "edits": []any{batchPair("single", "batch")}},
+	} {
+		if r := EditFile(args); !r.Success {
+			t.Fatal(r.Output)
+		}
+		if target, err := os.Readlink(link); err != nil || target != path {
+			t.Fatalf("link changed: %q %v", target, err)
+		}
+	}
+	checkBatchFile(t, path, "batch")
+}
+
 func TestBatchUpdateRejectsWholeBatch(t *testing.T) {
 	const src = "abc aaa"
 	path := batchFixture(t, src)

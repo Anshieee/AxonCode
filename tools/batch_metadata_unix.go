@@ -12,7 +12,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Linux POSIX ACL 通过扩展属性暴露。macOS 的独立 ACL 不在此检查范围内。
+// 路径被替换为 FIFO 时不等待写端，并拒绝跟随最后一段新出现的符号链接。
+const batchOpenFlags = unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_NOCTTY
+
+func checkBatchAttributes(os.FileInfo) error { return nil }
+
+// Linux POSIX ACL 通过扩展属性暴露。macOS 的独立 ACL 另行检查。
 // 不向新内容移植来源文件的扩展属性（可能含 capabilities 或签名）。
 func checkBatchMetadata(f *os.File, temp string) error {
 	info, err := f.Stat()
@@ -22,6 +27,9 @@ func checkBatchMetadata(f *os.File, temp string) error {
 	st := info.Sys().(*syscall.Stat_t)
 	if st.Nlink > 1 {
 		return fmt.Errorf("文件有多个硬链接，替换会断开链接")
+	}
+	if err := checkBatchACL(f, temp); err != nil {
+		return err
 	}
 	replacement, err := os.Stat(temp)
 	if err != nil {

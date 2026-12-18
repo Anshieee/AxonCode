@@ -1,12 +1,48 @@
 package tools
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
 )
+
+func TestBatchUpdateWindowsADS(t *testing.T) {
+	path := batchFixture(t, "old")
+	stream := path + ":axon-test"
+	if err := os.WriteFile(stream, []byte("extra"), 0600); err != nil {
+		t.Skip(err)
+	}
+	r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("old", "new")}})
+	if r.Success || !strings.Contains(r.Output, "备用数据流") {
+		t.Fatal(r.Output)
+	}
+	checkBatchFile(t, path, "old")
+	if data, err := os.ReadFile(stream); err != nil || string(data) != "extra" {
+		t.Fatalf("lost stream: %q %v", data, err)
+	}
+}
+
+func TestBatchUpdateWindowsHidden(t *testing.T) {
+	path := batchFixture(t, "old")
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = windows.SetFileAttributes(p, windows.FILE_ATTRIBUTE_HIDDEN); err != nil {
+		t.Fatal(err)
+	}
+	r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("old", "new")}})
+	if r.Success || !strings.Contains(r.Output, "文件属性") {
+		t.Fatal(r.Output)
+	}
+	checkBatchFile(t, path, "old")
+	if attrs, err := windows.GetFileAttributes(p); err != nil || attrs&windows.FILE_ATTRIBUTE_HIDDEN == 0 {
+		t.Fatalf("lost hidden attribute: %v", err)
+	}
+}
 
 func TestBatchUpdateWindowsTempPermission(t *testing.T) {
 	path := batchFixture(t, "old")

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"axoncode/tools"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -20,6 +21,31 @@ func updatePreviewArgs(path, oldS, newS string) string {
 		panic(err)
 	}
 	return string(b)
+}
+
+func TestBatchUpdatePreviewMissingFile(t *testing.T) {
+	// TUI 的其他测试可能已注入不同的工作区。仅在本用例的临时文件上建立行号缓存。
+	defer tools.SetSandboxMode(tools.CurrentSandboxMode())
+	tools.SetSandboxMode(tools.SandboxOff)
+	path := filepath.Join(t.TempDir(), "sample")
+	if err := os.WriteFile(path, []byte("first\nsecond"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"path": path, "edits": []any{map[string]any{"old_string": "second", "new_string": "changed"}}}
+	if r := tools.EditFile(args); !r.Success {
+		t.Fatal(r.Output)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	args["dry_run"] = true
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := formatUpdatePreview(string(raw)); !strings.Contains(out, "2 - second") {
+		t.Fatal(out)
+	}
 }
 
 func TestBatchUpdatePreviewLines(t *testing.T) {

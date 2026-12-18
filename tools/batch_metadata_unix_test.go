@@ -22,6 +22,21 @@ func TestBatchUpdateExtendedAttribute(t *testing.T) {
 	checkBatchFile(t, path, "old")
 }
 
+func TestBatchUpdateFIFO(t *testing.T) {
+	path := t.TempDir() + "/fifo"
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := batchSnapshot(path); err == nil {
+		t.Fatal("accepted FIFO snapshot")
+	}
+	// 模拟 Lstat 通过后路径被换成 FIFO。无需写端即可返回。
+	if f, _, err := openBatchFile(path, os.O_RDONLY); err == nil {
+		f.Close()
+		t.Fatal("accepted FIFO handle")
+	}
+}
+
 func TestBatchUpdateExecutableMode(t *testing.T) {
 	path := batchFixture(t, "old")
 	if err := os.Chmod(path, 0750); err != nil {

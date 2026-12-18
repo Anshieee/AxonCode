@@ -2,7 +2,14 @@
 
 package tools
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
-// 其他平台仅保留普通权限位，rename 不保留硬链接关系和额外文件属性。
-func checkBatchMetadata(*os.File, string) error { return nil }
+const batchOpenFlags = 0
+
+var errBatchUnsupported = errors.New("当前平台无法验证文件元数据，已拒绝批量替换")
+
+func checkBatchAttributes(os.FileInfo) error    { return errBatchUnsupported }
+func checkBatchMetadata(*os.File, string) error { return errBatchUnsupported }
