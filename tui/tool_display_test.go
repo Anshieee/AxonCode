@@ -103,9 +103,10 @@ func TestBatchUpdatePreview(t *testing.T) {
 	}
 }
 
-// TestUpdatePreviewLineNumbers 字符串模式 + 文件可读:locateLineInFile 反推出行号,
-// old/new 块都带行号。
+// 文件可读时 old/new 块都使用定位到的原文行号。
 func TestUpdatePreviewLineNumbers(t *testing.T) {
+	defer tools.SetSandboxMode(tools.CurrentSandboxMode())
+	tools.SetSandboxMode(tools.SandboxOff)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.txt")
 	if err := os.WriteFile(path, []byte("line1\nline2\nline3\nline4\n"), 0o644); err != nil {
@@ -151,5 +152,30 @@ func TestColorizeDiffBlock(t *testing.T) {
 	}
 	if !strings.Contains(out, "\x1b[") {
 		t.Errorf("expected ANSI styling, got:\n%s", out)
+	}
+}
+
+func TestUpdateLivePreviewResolvesCurrentTarget(t *testing.T) {
+	defer tools.SetSandboxMode(tools.CurrentSandboxMode())
+	tools.SetSandboxMode(tools.SandboxOff)
+	path := filepath.Join(t.TempDir(), "preview.txt")
+	write := func(content string) {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("target")
+	if r := tools.EditFile(map[string]any{"path": path, "old_string": "target", "new_string": "new"}); !r.Success {
+		t.Fatal(r.Output)
+	}
+	write("new\ntarget\ntarget")
+	out := formatUpdatePreview(updatePreviewArgs(path, "target", "new"))
+	if !strings.Contains(out, "候选第 2 行") || !strings.Contains(out, "候选第 3 行") || strings.Contains(out, "1 - target") {
+		t.Fatal(out)
+	}
+	write("head\r\none\n\ttwo")
+	out = formatUpdatePreview(updatePreviewArgs(path, "one\\n\\ttwo", "new"))
+	if !strings.Contains(out, "2 - one\n3 - \ttwo") || !strings.Contains(out, "还原字面量转义") {
+		t.Fatal(out)
 	}
 }

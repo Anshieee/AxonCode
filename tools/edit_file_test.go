@@ -22,7 +22,8 @@ func TestResolveEditTarget(t *testing.T) {
 		{"不存在", "y := 2", 0, ""},
 	}
 	for _, c := range cases {
-		got, n, _ := resolveEditTarget(content, c.search)
+		match := resolveEditTarget(content, c.search, false)
+		got, n := match.Actual, len(match.edits)
 		if n != c.wantCount {
 			t.Errorf("[%s] count=%d want %d", c.name, n, c.wantCount)
 			continue
@@ -36,13 +37,13 @@ func TestResolveEditTarget(t *testing.T) {
 func TestResolveEditTarget_Ambiguous(t *testing.T) {
 	content := "a := 1\nb := 2\na := 1\n"
 	// 精确出现 2 次 → count=2(上层据此要求 replace_all 或补上下文)
-	if _, n, _ := resolveEditTarget(content, "a := 1"); n != 2 {
+	if n := exactEditHits(content, "a := 1", false).count; n != 2 {
 		t.Fatalf("精确多处应 count=2, got %d", n)
 	}
 	// 空白容差下也多处 → count>1,不返回真实文本
-	got, n, _ := resolveEditTarget(content, "a := 1  ")
-	if n <= 1 || got != "" {
-		t.Fatalf("容差多处应 count>1 且不返回文本, got count=%d text=%q", n, got)
+	m := resolveEditTarget(content, "a := 1  ", false)
+	if m.Actual != "" || !strings.Contains(m.Message, "2 处") {
+		t.Fatal(m)
 	}
 }
 
@@ -96,5 +97,75 @@ func TestEditFile_RecordsLine(t *testing.T) {
 	// 编辑后再取:行号应是命中段的真实起始行(第 3 行),与"改后文件已无 target"无关
 	if ln, ok := RecordedEditLine(p, "target"); !ok || ln != 3 {
 		t.Fatalf("RecordedEditLine got (%d,%v) want (3,true)", ln, ok)
+	}
+}
+
+func TestUpdateFailureRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, old, reason string
+		all                       bool
+	}{
+		{"missing", "abc\n", "unknown", "无候选行", false},
+		{"stale", "one\nfunc a\n  changed\nend\n", "func a\n  old\nend", "上下文可能已过期", false},
+		{"newline", "top\r\nlast", "last\n", "换行差异", false},
+		{"cr", "top\na\rb", "a\nb", "换行差异", false},
+		{"overlap", "aaa", "aa", "多处", false},
+		{"escaped", "one\nx\ny\nx\ny", "x\\ny", "多处", false},
+		{"similar", "if a:\n    run()\nif b:\n\trun()\n", "  run()  ", "多处", false},
+		{"tolerant-all", "if a:\n    run()\nif b:\n\trun()\n", "  run()  ", "多处", true},
+		{"indent", "if a:\n    run()\nstop()\n", "if a:\n    run()\n    stop()", "缩进", false},
+		{"blank", "text\n\nend", "  ", "无候选行", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := batchFixture(t, tc.source)
+			preview, ok := PreviewEditFile(path, tc.old, tc.all)
+			r := EditFile(map[string]any{"path": path, "old_string": tc.old, "new_string": "X", "replace_all": tc.all})
+			if !ok || preview.Line != 0 || r.Success || r.Output != "错误: "+preview.Message || !strings.Contains(r.Output, tc.reason) || !strings.Contains(r.Output, "Read(offset=") {
+				t.Fatal(preview, r)
+			}
+			if _, found := RecordedEditLine(path, tc.old); found {
+				t.Fatal("failed edit cached")
+			}
+			checkBatchFile(t, path, tc.source)
+		})
+	}
+}
+
+func TestUpdateResolvedRanges(t *testing.T) {
+	for _, tc := range []struct {
+		source, old, newText, want string
+		all                        bool
+		line                       int
+	}{
+		{"prefix target suffix\ntarget\n", "target   ", "done", "prefix target suffix\ndone\n", false, 2},
+		{"a\r\nb\nc\r\nd\n", "b\nc", "B\nC", "a\r\nB\r\nC\r\nd\n", false, 2},
+		{"a\n\tb\nc\n", "    b\n", "B\n", "a\nB\nc\n", false, 2},
+		{"a\r\nb\r\n\tc\n", "b\\r\\n\\tc", "done", "a\r\ndone\n", false, 2},
+		{"a\\nb\na\nb", "a\\nb", "x", "x\na\nb", false, 1},
+		{"aaaaa", "aa", "x", "xxa", true, 1},
+		{"x\r\ny\nx\r\ny", "x\\ny", "z", "z\nz", true, 1},
+	} {
+		path := batchFixture(t, tc.source)
+		preview, ok := PreviewEditFile(path, tc.old, tc.all)
+		r := EditFile(map[string]any{"path": path, "old_string": tc.old, "new_string": tc.newText, "replace_all": tc.all})
+		if !ok || preview.Line != tc.line || !r.Success || !strings.Contains(r.Output, preview.Message) {
+			t.Fatal(tc, preview, r)
+		}
+		checkBatchFile(t, path, tc.want)
+	}
+}
+
+func TestUpdateBoundedDiagnostics(t *testing.T) {
+	source := strings.Repeat("start"+strings.Repeat("界", 1000)+"hidden\n", 30)
+	path := batchFixture(t, source)
+	for _, args := range []map[string]any{
+		{"path": path, "old_string": "start", "new_string": "done"},
+		{"path": path, "edits": []any{batchPair("start", "done")}, "dry_run": true},
+	} {
+		r := EditFile(args)
+		if r.Success || strings.Count(r.Output, "候选第") != 3 || !strings.Contains(r.Output, "候选第 3 行") || strings.Contains(r.Output, "hidden") || len(r.Output) > 1024 || strings.Contains(r.Output, "�") {
+			t.Fatal(r.Output)
+		}
+		checkBatchFile(t, path, source)
 	}
 }
