@@ -64,13 +64,11 @@ func batchUpdate(path string, args map[string]any) ToolResult {
 		if !ok || len(pair) != 2 || search == "" || search == replacement {
 			return ToolResult{Output: fmt.Sprintf("错误: edits[%d] 仅允许不同的字符串 old_string 和 new_string，old_string 不能为空", i)}
 		}
-		start, ambiguous := exactBatchMatch(content, search)
-		if start < 0 {
-			return ToolResult{Output: fmt.Sprintf("错误: edits[%d] 未找到 old_string。批量编辑仅统一换行，不容忍空白或缩进差异，也不还原字面量转义，请重新 Read 并复制原文", i)}
+		hits := exactEditHits(content, search, false)
+		if hits.count != 1 {
+			return ToolResult{Output: fmt.Sprintf("错误: edits[%d] %s。批量编辑仅统一换行，不容忍空白或缩进差异，也不还原字面量转义", i, hits.failure(content, search, false))}
 		}
-		if ambiguous {
-			return ToolResult{Output: fmt.Sprintf("错误: edits[%d] 匹配多处，请增加上下文", i)}
-		}
+		start := hits.edits[0].Start
 		prefix := content[:start]
 		matches[i] = batchMatch{Edit: udiff.Edit{Start: start, End: start + len(search), New: replacement}, index: i, old: old,
 			line: 1 + strings.Count(prefix, "\n"), column: 1 + utf8.RuneCountInString(prefix[strings.LastIndexByte(prefix, '\n')+1:])}
@@ -101,7 +99,7 @@ func batchUpdate(path string, args map[string]any) ToolResult {
 		return ToolResult{Success: true, Output: "预览（未写入）\n" + report.String()}
 	}
 	if crlf {
-		updated = applyBatchCRLF(string(data), edits)
+		updated = applyEditsCRLF(string(data), edits)
 	}
 	if err := commitBatch(target, info, data, updated); err != nil {
 		return ToolResult{Output: fmt.Sprintf("整批写入失败，本批次未提交任何修改 (%s): %v", path, err)}
@@ -150,7 +148,7 @@ func openBatchFile(path string, flags int) (*os.File, os.FileInfo, error) {
 }
 
 // 将归一化后的边界映射回原始字节，只为替换文本采用 CRLF，保留其他行的换行。
-func applyBatchCRLF(raw string, edits []udiff.Edit) string {
+func applyEditsCRLF(raw string, edits []udiff.Edit) string {
 	pos, normalizedPos := 0, 0
 	advance := func(end int) {
 		for normalizedPos < end {
@@ -173,24 +171,15 @@ func applyBatchCRLF(raw string, edits []udiff.Edit) string {
 	return out.String()
 }
 
-func exactBatchMatch(content, search string) (int, bool) {
-	if search == "" {
-		return -1, false
-	}
-	start := strings.Index(content, search)
-	// 从下一字节继续，识别 aaa 中 aa 这样的重叠命中。
-	return start, start >= 0 && strings.Contains(content[start+1:], search)
-}
-
 // LocateBatchEditLine 按批量编辑的精确规则定位，歧义或无匹配时不显示行号。
 func LocateBatchEditLine(content, old string) int {
 	content, _ = toLF(content)
 	old, _ = toLF(old)
-	start, ambiguous := exactBatchMatch(content, old)
-	if start < 0 || ambiguous {
+	hits := exactEditHits(content, old, false)
+	if hits.count != 1 {
 		return 0
 	}
-	return strings.Count(content[:start], "\n") + 1
+	return strings.Count(content[:hits.edits[0].Start], "\n") + 1
 }
 
 // 先在同目录完整写入，提交前重新核对文件身份、权限和原始字节。

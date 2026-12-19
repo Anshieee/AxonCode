@@ -16,12 +16,13 @@ import (
 // 单行参数截断阈值 80 字符,避免长 prompt/正则把整行撑爆。
 // 不带图标:emoji 在不同终端宽度不一致会把右栏分割线推偏,纯文字最稳。
 func formatToolCallLine(name, argsJSON string) string {
-	var preview toolPreview
+	preview := toolPreview{live: true}
 	return preview.callLine(name, argsJSON)
 }
 
 // 重建一次历史记录时只缓存最近一个文件。实时调用和下次重建均重新读取。
 type toolPreview struct {
+	live           bool
 	path, snapshot string
 }
 
@@ -93,9 +94,9 @@ func (p *toolPreview) update(argsJSON string) string {
 			old, _ := pair["old_string"].(string)
 			newText, _ := pair["new_string"].(string)
 			line, cached := tools.RecordedEditLine(path, old)
-			if !cached || args["dry_run"] == true {
-				if current := tools.LocateBatchEditLine(p.batchContent(path), old); current > 0 {
-					line = current
+			if p.live || !cached || args["dry_run"] == true {
+				if content := p.batchContent(path); content != "" {
+					line = tools.LocateBatchEditLine(content, old)
 				}
 			}
 			old = strings.ReplaceAll(old, "\r\n", "\n")
@@ -112,21 +113,22 @@ func (p *toolPreview) update(argsJSON string) string {
 	if oldS == "" && newS == "" {
 		return header
 	}
-	// diff 行号:
-	//  ① 编辑已执行过 → 直接取 EditFile 在编辑时(文件还是改前)记下的精确行号,最准、与当前文件无关;
-	//  ② 还没执行(实时预览,ToolCallStartMsg)→ 缓存里没有,grep 改前文件里的 old_string 兜底。
-	//  ③ 实在没有 → 再试 new_string(极端兜底)。
+	// 实时预览以当前文件为准，历史记录使用写入时的行号。
 	path := strVal(args["path"])
-	startLine := 0
-	if v, ok := tools.RecordedEditLine(path, oldS); ok {
-		startLine = v
-	} else if oldS != "" {
-		startLine = locateLineInFile(path, oldS)
+	startLine, cached := tools.RecordedEditLine(path, oldS)
+	if p.live || !cached {
+		startLine = 0
+		all, _ := args["replace_all"].(bool)
+		if match, ok := tools.PreviewEditFile(path, oldS, all); ok {
+			startLine = match.Line
+			header += "\n" + match.Message
+			if match.Line > 0 {
+				oldS = match.Actual
+			}
+		}
 	}
-	if startLine == 0 && newS != "" {
-		startLine = locateLineInFile(path, newS)
-	}
-
+	oldS = strings.ReplaceAll(oldS, "\r\n", "\n")
+	newS = strings.ReplaceAll(newS, "\r\n", "\n")
 	var sb strings.Builder
 	sb.WriteString(header)
 	sb.WriteString("\n\n~~~diff\n")
@@ -134,20 +136,6 @@ func (p *toolPreview) update(argsJSON string) string {
 	writeDiffBlock(&sb, newS, "+", startLine)
 	sb.WriteString("~~~")
 	return sb.String()
-}
-
-// locateLineInFile 读 path,定位 needle 的首行行号(1-indexed),读不到 / 没匹配返回 0。
-// 复用 tools.LocateEditTargetLine —— 与 EditFile 同一套多级容差匹配(精确→unescape→空白/缩进容差),
-// 所以模型 old_string 有空白/缩进/CRLF 漂移、但 EditFile 容差匹配成功时,预览也照样能渲染行号。
-func locateLineInFile(path, needle string) int {
-	if path == "" || needle == "" {
-		return 0
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0
-	}
-	return tools.LocateEditTargetLine(string(data), needle)
 }
 
 const (
