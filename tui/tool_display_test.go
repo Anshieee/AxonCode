@@ -155,6 +155,26 @@ func TestColorizeDiffBlock(t *testing.T) {
 	}
 }
 
+func TestUpdateTolerantLineInPreviewAndHistory(t *testing.T) {
+	defer tools.SetSandboxMode(tools.CurrentSandboxMode())
+	tools.SetSandboxMode(tools.SandboxOff)
+	path := filepath.Join(t.TempDir(), "preview.txt")
+	if err := os.WriteFile(path, []byte("prefix foo suffix\nfoo\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := updatePreviewArgs(path, "  foo", "BAR")
+	if out := formatUpdatePreview(args); !strings.Contains(out, "\n2 - foo\n2 + BAR\n") {
+		t.Fatal(out)
+	}
+	if r := tools.EditFile(map[string]any{"path": path, "old_string": "  foo", "new_string": "BAR"}); !r.Success {
+		t.Fatal(r.Output)
+	}
+	var history toolPreview
+	if out := history.callLine("Update", args); !strings.Contains(out, "\n2 + BAR\n") {
+		t.Fatal(out)
+	}
+}
+
 func TestUpdateLivePreviewResolvesCurrentTarget(t *testing.T) {
 	defer tools.SetSandboxMode(tools.CurrentSandboxMode())
 	tools.SetSandboxMode(tools.SandboxOff)
