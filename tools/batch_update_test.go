@@ -9,9 +9,28 @@ import (
 	"testing"
 )
 
+func useWorkspace(t *testing.T, dir string) {
+	t.Helper()
+	prev := sbWorkspace.Load()
+	t.Cleanup(func() { sbWorkspace.Store(prev) })
+	SetSandboxWorkspace(dir)
+}
+
+func testTarget(t *testing.T, path string) fileTarget {
+	t.Helper()
+	target, err := confineToWorkspace(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(target.close)
+	return target
+}
+
 func batchFixture(t *testing.T, source string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "batch.txt")
+	dir := t.TempDir()
+	useWorkspace(t, dir)
+	path := filepath.Join(dir, "batch.txt")
 	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -63,10 +82,11 @@ func TestBatchUpdateSnapshot(t *testing.T) {
 
 func TestBatchUpdateRejectsDirectory(t *testing.T) {
 	path := t.TempDir()
-	if _, _, err := batchSnapshot(path); err == nil {
+	useWorkspace(t, path)
+	if _, _, err := testTarget(t, path).snapshot(-1); err == nil {
 		t.Fatal("accepted directory snapshot")
 	}
-	if f, _, err := openBatchFile(path, os.O_RDONLY); err == nil {
+	if f, _, err := testTarget(t, path).openBatchFile(os.O_RDONLY); err == nil {
 		f.Close()
 		t.Fatal("accepted directory handle")
 	}
@@ -129,14 +149,15 @@ func TestBatchUpdateReadOnly(t *testing.T) {
 }
 func TestBatchUpdateConcurrentChange(t *testing.T) {
 	path := batchFixture(t, "old")
-	info, _, err := batchSnapshot(path)
+	target := testTarget(t, path)
+	info, _, err := target.snapshot(-1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(path, []byte("new"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = new(FileVersions).commit(path, path, fingerprint(info, []byte("old")), "bad"); err == nil {
+	if err = new(FileVersions).commit(path, target, fingerprint(info, []byte("old")), "bad"); err == nil {
 		t.Fatal("accepted stale snapshot")
 	}
 	checkBatchFile(t, path, "new")
@@ -144,14 +165,15 @@ func TestBatchUpdateConcurrentChange(t *testing.T) {
 
 func TestBatchUpdateCompetingCommits(t *testing.T) {
 	path := batchFixture(t, "old")
-	info, _, err := batchSnapshot(path)
+	target := testTarget(t, path)
+	info, _, err := target.snapshot(-1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	results := make(chan string, 2)
 	for _, next := range []string{"first", "second"} {
 		go func() {
-			if new(FileVersions).commit(path, path, fingerprint(info, []byte("old")), next) != nil {
+			if new(FileVersions).commit(path, target, fingerprint(info, []byte("old")), next) != nil {
 				results <- ""
 				return
 			}
@@ -196,7 +218,8 @@ func TestBatchUpdateExactOnly(t *testing.T) {
 
 func TestBatchUpdateSameContentReplacement(t *testing.T) {
 	path := batchFixture(t, "old")
-	info, _, err := batchSnapshot(path)
+	target := testTarget(t, path)
+	info, _, err := target.snapshot(-1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +229,7 @@ func TestBatchUpdateSameContentReplacement(t *testing.T) {
 	if err = os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}
-	if err = new(FileVersions).commit(path, path, fingerprint(info, []byte("old")), "bad"); err == nil {
+	if err = new(FileVersions).commit(path, target, fingerprint(info, []byte("old")), "bad"); err == nil {
 		t.Fatal("accepted replaced file")
 	}
 	checkBatchFile(t, path, "old")
@@ -264,20 +287,15 @@ func TestBatchUpdateLinkedWorkspace(t *testing.T) {
 	root := t.TempDir()
 	alias := filepath.Join(t.TempDir(), "workspace")
 	batchDirectoryLink(t, root, alias)
-	defer sbWorkspace.Store(sbWorkspace.Load())
-	SetSandboxWorkspace(alias)
+	useWorkspace(t, alias)
 	path := filepath.Join(alias, "nested", "demo")
 	real := filepath.Join(root, "nested", "demo")
 	if r := WriteFile(map[string]any{"path": path, "content": "abc"}); !r.Success {
 		t.Fatal(r.Output)
 	}
-	a, err := confineToWorkspace(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := confineToWorkspace(real)
-	if err != nil || a != b {
-		t.Fatalf("different lock paths %q %q: %v", a, b, err)
+	a, b := testTarget(t, path), testTarget(t, real)
+	if a.abs != b.abs {
+		t.Fatalf("different lock paths %q %q", a.abs, b.abs)
 	}
 	if r := EditFile(map[string]any{"path": path, "edits": []any{batchPair("a", "A")}}); !r.Success {
 		t.Fatal(r.Output)
@@ -297,6 +315,7 @@ func TestBatchUpdateLinkedWorkspace(t *testing.T) {
 	}
 
 	outside := batchFixture(t, "old")
+	SetSandboxWorkspace(alias)
 	batchDirectoryLink(t, filepath.Dir(outside), filepath.Join(root, "escape"))
 	escape := filepath.Join(alias, "escape", filepath.Base(outside))
 	for _, r := range []ToolResult{

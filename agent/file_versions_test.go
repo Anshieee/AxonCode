@@ -15,6 +15,8 @@ import (
 
 func TestFileVersionsReviewAndDiagnostics(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "example")
+	tools.SetSandboxWorkspace(filepath.Dir(path))
+	t.Cleanup(func() { tools.SetSandboxWorkspace("") })
 	ctx := tools.WithFileVersions(t.Context(), new(tools.FileVersions))
 	write := mkTC("Write", fmt.Sprintf(`{"path":%q,"content":"mine"}`, path))
 	update := mkTC("Update", `{"old_string":"a","new_string":"A"}`)
@@ -63,6 +65,8 @@ func TestFileVersionsReviewAndDiagnostics(t *testing.T) {
 
 func TestFileVersionsAgentIsolation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "example")
+	tools.SetSandboxWorkspace(filepath.Dir(path))
+	t.Cleanup(func() { tools.SetSandboxWorkspace("") })
 	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +91,8 @@ func TestFileVersionsAgentIsolation(t *testing.T) {
 
 func TestFileVersionsRejectedReview(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "example")
+	tools.SetSandboxWorkspace(filepath.Dir(path))
+	t.Cleanup(func() { tools.SetSandboxWorkspace("") })
 	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
 	}

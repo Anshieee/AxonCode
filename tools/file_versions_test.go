@@ -91,7 +91,7 @@ func TestFileVersionsCreationAndReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireConflict(t, v.WriteFile(args))
-	if err := v.commit(path, path, fileVersion{}, "mine"); err == nil {
+	if err := v.commit(path, testTarget(t, path), fileVersion{}, "mine"); err == nil {
 		t.Fatal("exclusive creation overwrote a file")
 	}
 	checkBatchFile(t, path, "external")
@@ -190,6 +190,7 @@ func TestFileVersionsAliasRetarget(t *testing.T) {
 func TestFileVersionsCreateThenOverwrite(t *testing.T) {
 	var v FileVersions
 	path := filepath.Join(t.TempDir(), "new")
+	useWorkspace(t, filepath.Dir(path))
 	args := map[string]any{"path": path}
 	if v.ReadFile(args).Success {
 		t.Fatal("expected missing")
@@ -205,11 +206,11 @@ func TestFileVersionsCreateThenOverwrite(t *testing.T) {
 
 func TestFileVersionsReadLimit(t *testing.T) {
 	path := batchFixture(t, "abc")
-	info, data, err := limitedSnapshot(path, 3)
+	info, data, err := testTarget(t, path).snapshot(3)
 	if err != nil || string(data) != "abc" {
 		t.Fatal(string(data), err)
 	}
-	if _, _, err := limitedSnapshot(path, 2); !errors.Is(err, errSnapshotTooLarge) {
+	if _, _, err := testTarget(t, path).snapshot(2); !errors.Is(err, errSnapshotTooLarge) {
 		t.Fatal(err)
 	}
 	// The stream grew after f.Stat. Stop on the first byte past the limit.
@@ -237,7 +238,8 @@ func TestFileVersionsOverwriteUsesDigest(t *testing.T) {
 	if r := v.ReadFile(map[string]any{"path": path}); !r.Success {
 		t.Fatal(r)
 	}
-	version, data, err := v.snapshot(path, path, true)
+	target := testTarget(t, path)
+	version, data, err := v.snapshot(path, target, true)
 	if err != nil || data != nil {
 		t.Fatal("overwrite should not buffer the original", err)
 	}
@@ -247,7 +249,7 @@ func TestFileVersionsOverwriteUsesDigest(t *testing.T) {
 	if err := os.Chtimes(path, version.info.ModTime(), version.info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.commit(path, path, version, "bad"); !errors.Is(err, errFileConflict) {
+	if err := v.commit(path, target, version, "bad"); !errors.Is(err, errFileConflict) {
 		t.Fatal(err)
 	}
 	checkBatchFile(t, path, "xyz")

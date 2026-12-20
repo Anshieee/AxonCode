@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync/atomic"
 )
 
@@ -125,7 +124,7 @@ func sandboxCmd(command, cwd string) (*exec.Cmd, error) {
 
 // Write 可以新建多级目录。只拼回不存在的路径分量；遇到悬空链接时
 // 必须拒绝，否则 Write 可能跟随该链接在工作区外创建文件。
-// 此处不固定父目录句柄，无法防止外部进程在解析与写入之间替换目录。
+// 这里只负责规范化路径；实际写入由 os.Root 约束。
 func physicalWritePath(abs string) (string, error) {
 	parent := abs
 	for {
@@ -147,34 +146,6 @@ func physicalWritePath(abs string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(real, suffix), nil
-}
-
-// confineToWorkspace 用物理路径检查归属，并将同一路径交给文件锁和实际读写。
-// 这是 axoncode 写文件工具(Write/Edit)能"真正强制"的边界:落盘由 axoncode 自己在 Go 里做,
-// 不像 Bash 命令只能看字符串。两种沙箱模式下都生效(文件工具始终写宿主,理应锁在 workspace)。
-// workspace 未注入时(启动时必注入,极少触发)退化为放行,不阻断正常使用。
-func confineToWorkspace(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", fmt.Errorf("路径错误: %v", err)
-	}
-	target, err := physicalWritePath(abs)
-	if err != nil {
-		return "", err
-	}
-	ws := sandboxWorkspace()
-	if CurrentSandboxMode() == SandboxOff || ws == "" {
-		return target, nil
-	}
-	root, err := physicalExistingPath(ws)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(root, target)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("拒绝写入 workspace 外的文件:%s(沙箱只允许修改 workspace 内的文件)", abs)
-	}
-	return target, nil
 }
 
 // nativePolicyCheck 跑 native 黑名单。命中返回原因;否则放行。

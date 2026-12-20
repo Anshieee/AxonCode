@@ -87,11 +87,11 @@ func conflict(path string) error {
 
 // A successful explicit preview may replace an old baseline. Rendering the UI
 // or starting a review must never silently rebase an outstanding edit.
-func (v *FileVersions) snapshot(path, target string, overwrite bool) (fileVersion, []byte, error) {
+func (v *FileVersions) snapshot(path string, target fileTarget, overwrite bool) (fileVersion, []byte, error) {
 	// On Windows an open read handle can prevent another agent's rename.
-	defer lockUpdate(target)()
+	defer lockUpdate(target.abs)()
 	abs, _ := filepath.Abs(path)
-	logical, physical := aliasKey(abs), versionKey(target)
+	logical, physical := aliasKey(abs), versionKey(target.abs)
 	v.mu.Lock()
 	prior, known := v.files[physical]
 	previous := v.aliases[logical]
@@ -101,14 +101,14 @@ func (v *FileVersions) snapshot(path, target string, overwrite bool) (fileVersio
 	}
 	if overwrite && (!known || prior.info == nil) {
 		// A blind Write is create-only. Do not load an unbounded existing file just to reject it.
-		if _, err := os.Lstat(target); os.IsNotExist(err) {
+		if _, err := target.lstat(target.name); os.IsNotExist(err) {
 			return fileVersion{}, nil, nil
 		} else if err != nil {
 			return fileVersion{}, nil, err
 		}
 		return fileVersion{}, nil, fmt.Errorf("%w；覆盖已有文件前必须先读取", conflict(path))
 	}
-	f, info, err := openSnapshot(target)
+	f, info, err := target.openSnapshot()
 	if err != nil {
 		if known && os.IsNotExist(err) {
 			return fileVersion{}, nil, conflict(path)
@@ -160,31 +160,38 @@ func PinFileReview(ctx context.Context, path string, overwrite bool) (context.Co
 	if err != nil {
 		return ctx, err
 	}
+	defer target.close()
 	v := versions(ctx)
 	version, _, err := v.snapshot(path, target, overwrite)
 	if err != nil {
 		return ctx, err
 	}
 	review := &FileVersions{reviewOwner: v}
-	review.record(path, target, version)
+	review.record(path, target.abs, version)
 	return WithFileVersions(ctx, review), nil
 }
 
-func (v *FileVersions) commit(path, target string, original fileVersion, updated string) error {
-	defer lockUpdate(target)()
-	current, err := confineToWorkspace(path)
+func (v *FileVersions) commit(path string, target fileTarget, original fileVersion, updated string) error {
+	defer lockUpdate(target.abs)()
+	if target.root == nil && CurrentSandboxMode() != SandboxOff {
+		return errors.New("沙箱已启用隔离，拒绝写入")
+	}
+	if target.root != nil && target.ws != sbWorkspace.Load() {
+		return errors.New("沙箱 workspace 配置已变更，拒绝写入")
+	}
+	current, err := resolveWritePath(path)
 	if err != nil {
 		return err
 	}
-	if current != target {
+	if current != target.abs {
 		return conflict(path)
 	}
 	var written os.FileInfo
 	if original.info == nil {
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		if err := target.mkdirParents(); err != nil {
 			return err
 		}
-		f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		f, err := target.open(os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 		if os.IsExist(err) {
 			return conflict(path)
 		}
@@ -203,7 +210,7 @@ func (v *FileVersions) commit(path, target string, original fileVersion, updated
 			return closeErr
 		}
 	} else {
-		written, err = replaceFile(target, original, updated)
+		written, err = target.replaceFile(original, updated)
 		if err != nil {
 			if os.IsNotExist(err) {
 				return conflict(path)
@@ -215,7 +222,7 @@ func (v *FileVersions) commit(path, target string, original fileVersion, updated
 	if v.reviewOwner != nil {
 		v = v.reviewOwner
 	}
-	v.record(path, target, fingerprint(written, []byte(updated)))
+	v.record(path, target.abs, fingerprint(written, []byte(updated)))
 	CodeGraphInvalidate()
 	return nil
 }

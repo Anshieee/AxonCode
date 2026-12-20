@@ -56,8 +56,7 @@ func testNativeWriteBoundary(t *testing.T, launch nativeLauncher) {
 }
 
 func TestNativePolicyIndependentOfCwd(t *testing.T) {
-	defer sbWorkspace.Store(sbWorkspace.Load())
-	SetSandboxWorkspace(t.TempDir())
+	useWorkspace(t, t.TempDir())
 	ws, err := filepath.EvalSymlinks(sandboxWorkspace())
 	if err != nil {
 		t.Fatal(err)
@@ -95,8 +94,7 @@ func TestNativeInitializationFailure(t *testing.T) {
 	defer func() { nativeBackend = orig }()
 	defer SetSandboxMode(CurrentSandboxMode())
 	SetSandboxMode(SandboxNative)
-	defer sbWorkspace.Store(sbWorkspace.Load())
-	SetSandboxWorkspace(t.TempDir())
+	useWorkspace(t, t.TempDir())
 	failure := errors.New("simulated sandbox initialization failure")
 	dir := t.TempDir()
 	for _, probe := range []bool{true, false} {
@@ -148,7 +146,7 @@ func TestNativeRejectsInvalidWorkspaceBeforeLaunch(t *testing.T) {
 		{filepath.Join(dir, "missing"), "工作区不可用"},
 		{alias, "workspace 已变更"},
 	} {
-		commandWorkspace(t, tc.path)
+		useWorkspace(t, tc.path)
 		if tc.path == alias {
 			if err := os.Remove(alias); err != nil {
 				t.Fatal(err)
@@ -171,7 +169,7 @@ func TestNativeRejectsInvalidWorkspaceBeforeLaunch(t *testing.T) {
 }
 
 func TestNativeProbeUsesPrivateWorkspace(t *testing.T) {
-	commandWorkspace(t, "")
+	useWorkspace(t, "")
 	orig := nativeBackend
 	defer func() { nativeBackend = orig }()
 	t.Setenv("AXONCODE_LSP", "on")

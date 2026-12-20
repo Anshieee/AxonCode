@@ -28,19 +28,20 @@ func DisplayEditFile(path, old string, all bool) (EditTarget, bool) {
 }
 
 func previewEditFile(v *FileVersions, path, old string, all bool) (EditTarget, bool) {
-	abs, err := confineToWorkspace(path)
+	target, err := confineToWorkspace(path)
 	if err != nil {
 		return EditTarget{}, false
 	}
-	defer lockUpdate(abs)()
-	info, data, err := batchSnapshot(abs)
+	defer target.close()
+	defer lockUpdate(target.abs)()
+	info, data, err := target.snapshot(-1)
 	if err != nil {
 		return EditTarget{}, false
 	}
 	lf, _ := toLF(string(data))
 	match := resolveEditTarget(lf, old, all)
 	if v != nil && match.Line > 0 {
-		v.record(path, abs, fingerprint(info, data))
+		v.record(path, target.abs, fingerprint(info, data))
 	}
 	return match, true
 }

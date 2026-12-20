@@ -85,7 +85,7 @@ func TestLocateEditTargetLine(t *testing.T) {
 
 func TestEditFile_RecordsLine(t *testing.T) {
 	dir := t.TempDir()
-	// workspace 未注入时 confineToWorkspace 放行,临时绝对路径直接可写。
+	useWorkspace(t, dir)
 	p := dir + "/f.txt"
 	if err := os.WriteFile(p, []byte("l1\nl2\ntarget\nl4\n"), 0o644); err != nil {
 		t.Fatal(err)
