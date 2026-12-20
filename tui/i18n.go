@@ -234,8 +234,8 @@ var translations = map[string]map[Lang]string{
 		LangEN: "Sandbox turned off: commands run with no isolation and Write/Edit are no longer confined to the workspace. Use only when you fully trust the workload.",
 	},
 	"sandbox.switched_native_os": {
-		LangZH: "已切到 native 沙箱(OS 隔离:文件只能写 workspace 内,host 其余只读;读和网络不限)",
-		LangEN: "Switched to native sandbox (OS isolation: writes confined to workspace, rest of host read-only; reads and network unrestricted)",
+		LangZH: "已切到 native 沙箱(OS 隔离:可写目录为工作区、临时目录和工具缓存;读和网络不限)",
+		LangEN: "Switched to native sandbox (OS isolation: writes confined to the workspace, temporary directories and tool caches; reads and network unrestricted)",
 	},
 	"sandbox.switched_native_soft": {
 		LangZH: "已切到 native 沙箱(软策略:本平台无 OS 隔离,仅黑名单拦明显危险命令;防误操作,非硬隔离)",

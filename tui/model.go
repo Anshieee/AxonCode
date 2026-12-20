@@ -3086,6 +3086,8 @@ func (m *model) applySandboxMode(mode tools.SandboxMode) tea.Cmd {
 		m.invalidateBanner()
 		if tools.NativeIsolationActive() {
 			m.appendChat("assistant", T("sandbox.switched_native_os"))
+		} else if err := tools.NativeIsolationError(); err != nil {
+			m.appendChat("assistant", err.Error())
 		} else {
 			m.appendChat("assistant", T("sandbox.switched_native_soft"))
 		}

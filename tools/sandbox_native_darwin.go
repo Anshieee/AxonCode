@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
@@ -19,65 +20,47 @@ import (
 //
 // 注:sandbox-exec 被 Apple 标记 deprecated,但至今可用、也是系统级沙箱的同一套机制。
 
-var (
-	sbxProbeOnce sync.Once
-	sbxProbeOK   bool
-)
+const seatbeltBin = "/usr/bin/sandbox-exec"
 
-// nativeIsolationAvailable 报告本机能否做 native OS 隔离。
-// 不只查 sandbox-exec 是否存在,而是**实跑一个极简 profile 确认它真能用**——
-// 应对 Apple 移除/禁用、环境受限等"二进制在但跑不起来"的情况。探测一次、整会话缓存。
-// 探测失败 → 一致退回软策略(nativeShellCmd 走裸 shell,SandboxCheck 走黑名单,状态面板显示"软策略")。
-func nativeIsolationAvailable() bool {
-	sbxProbeOnce.Do(func() {
-		if _, err := exec.LookPath("sandbox-exec"); err != nil {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		// 极简 profile + /usr/bin/true:成功即说明 Seatbelt 基础设施可用
-		err := exec.CommandContext(ctx, "sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true").Run()
-		sbxProbeOK = err == nil
-	})
-	return sbxProbeOK
+var nativeBackend = sync.OnceValues(func() (nativeLauncher, error) {
+	if err := probeSeatbelt(seatbeltBin); err != nil {
+		return nil, err
+	}
+	return seatbeltShellCmd, nil
+})
+
+func probeSeatbelt(bin string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// 使用实际策略模板探测，失败时将原因传给命令调用方。
+	args := seatbeltArgs([]string{"/private/tmp"})
+	out, err := exec.CommandContext(ctx, bin, append(args, "/usr/bin/true")...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("macOS Seatbelt 沙箱初始化失败，拒绝执行: %w %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
-// nativeShellCmd 构造在 Seatbelt 沙箱里跑命令的 *exec.Cmd;sandbox-exec 不可用则退回裸 shell。
-func nativeShellCmd(command, cwd string) *exec.Cmd {
-	if !nativeIsolationAvailable() {
-		return plainShellCmd(command, cwd)
-	}
-	profile := seatbeltProfile(nativeWritableRoots(cwd))
-	c := exec.Command("sandbox-exec", "-p", profile, "sh", "-c", command)
-	if cwd != "" {
-		c.Dir = cwd
-	}
-	return c
+func seatbeltShellCmd(command, cwd string, roots []string) (*exec.Cmd, error) {
+	args := append(seatbeltArgs(roots), "/bin/sh", "-c", command)
+	cmd := exec.Command(seatbeltBin, args...)
+	cmd.Dir = cwd
+	return cmd, nil
 }
 
-// seatbeltProfile 生成 SBPL:允许默认 → 禁所有写 → 放行给定可写目录 + 标准流/设备。
-func seatbeltProfile(writable []string) string {
+// 路径通过 sandbox-exec 的 -D 参数单独传递，不把路径内容拼入 SBPL。
+func seatbeltArgs(writable []string) []string {
+	var args []string
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n")
-	for _, p := range writable {
-		b.WriteString("  (subpath ")
-		b.WriteString(sbplQuote(p))
-		b.WriteString(")\n")
+	for i, path := range writable {
+		key := fmt.Sprintf("AXON_ROOT_%d", i)
+		args = append(args, "-D", key+"="+path)
+		fmt.Fprintf(&b, "  (subpath (param %q))\n", key)
 	}
 	for _, lit := range []string{"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/dtracehelper", "/dev/random", "/dev/urandom"} {
-		b.WriteString("  (literal ")
-		b.WriteString(sbplQuote(lit))
-		b.WriteString(")\n")
+		fmt.Fprintf(&b, "  (literal %q)\n", lit)
 	}
-	b.WriteString("  (subpath ")
-	b.WriteString(sbplQuote("/dev/fd"))
-	b.WriteString("))\n")
-	return b.String()
-}
-
-// sbplQuote 把字符串安全放进 SBPL 字面量(转义反斜杠与双引号)。
-func sbplQuote(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	return `"` + s + `"`
+	b.WriteString("  (subpath \"/dev/fd\"))\n")
+	return append(args, "-p", b.String())
 }

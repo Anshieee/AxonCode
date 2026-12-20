@@ -46,12 +46,17 @@ func closeServersLocked() {
 }
 
 func lspCommand(mode SandboxMode, root, exe string, args ...string) *exec.Cmd {
-	if mode == SandboxNative && nativeIsolationAvailable() {
+	if mode == SandboxNative && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 		parts := append([]string{exe}, args...)
 		for i, s := range parts {
 			parts[i] = "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 		}
-		return nativeShellCmd("exec "+strings.Join(parts, " "), root)
+		cmd, err := nativeShellCmd("exec "+strings.Join(parts, " "), root)
+		if err != nil {
+			// LSP 的命令工厂只返回 *exec.Cmd，由 Start 将启动错误交给调用方。
+			return &exec.Cmd{Err: err}
+		}
+		return cmd
 	}
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" && (strings.EqualFold(filepath.Ext(exe), ".cmd") || strings.EqualFold(filepath.Ext(exe), ".bat")) {
