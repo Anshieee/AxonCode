@@ -173,8 +173,11 @@ func PinFileReview(ctx context.Context, path string, overwrite bool) (context.Co
 
 func (v *FileVersions) commit(path string, target fileTarget, original fileVersion, updated string) error {
 	defer lockUpdate(target.abs)()
-	if (target.root == nil && CurrentSandboxMode() != SandboxOff) || (target.root != nil && target.ws != sbWorkspace.Load()) {
-		return conflict(path)
+	if target.root == nil && CurrentSandboxMode() != SandboxOff {
+		return errors.New("沙箱已启用隔离，拒绝写入")
+	}
+	if target.root != nil && target.ws != sbWorkspace.Load() {
+		return errors.New("沙箱 workspace 配置已变更，拒绝写入")
 	}
 	current, err := resolveWritePath(path)
 	if err != nil {

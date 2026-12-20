@@ -1,11 +1,19 @@
 package tools
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func requirePathAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected %q to be absent, got %v", path, err)
+	}
+}
 
 func TestWorkspaceRequired(t *testing.T) {
 	defer SetSandboxMode(CurrentSandboxMode())
@@ -30,6 +38,7 @@ func TestWorkspaceRequired(t *testing.T) {
 		if _, err := PinFileReview(t.Context(), path, false); err == nil {
 			t.Fatal("review without a workspace")
 		}
+		requirePathAbsent(t, filepath.Dir(missing))
 		checkBatchFile(t, path, "old")
 	}
 }
@@ -61,6 +70,50 @@ func TestWorkspaceFileOperations(t *testing.T) {
 	}
 }
 
+func TestWorkspaceOffAllowsOutsideConfiguredRoot(t *testing.T) {
+	defer SetSandboxMode(CurrentSandboxMode())
+	SetSandboxMode(SandboxOff)
+	useWorkspace(t, t.TempDir())
+	path := filepath.Join(t.TempDir(), "outside")
+	var v FileVersions
+	if r := v.WriteFile(map[string]any{"path": path, "content": "old"}); !r.Success {
+		t.Fatal(r.Output)
+	}
+	if r := v.EditFile(map[string]any{"path": path, "old_string": "old", "new_string": "new"}); !r.Success {
+		t.Fatal(r.Output)
+	}
+	checkBatchFile(t, path, "new")
+}
+
+func TestWorkspaceChangeBeforeCommit(t *testing.T) {
+	defer SetSandboxMode(CurrentSandboxMode())
+	for _, tc := range []struct {
+		mode SandboxMode
+		want string
+	}{
+		{SandboxOff, "已启用隔离"},
+		{SandboxNative, "workspace 配置已变更"},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			SetSandboxMode(tc.mode)
+			dir := t.TempDir()
+			useWorkspace(t, dir)
+			path := filepath.Join(dir, "nested", "new")
+			target := testTarget(t, path)
+			if tc.mode == SandboxOff {
+				SetSandboxMode(SandboxNative)
+			} else {
+				SetSandboxWorkspace(t.TempDir())
+			}
+			err := new(FileVersions).commit(path, target, fileVersion{}, "bad")
+			if err == nil || errors.Is(err, errFileConflict) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected sandbox rejection containing %q, got %v", tc.want, err)
+			}
+			requirePathAbsent(t, filepath.Dir(path))
+		})
+	}
+}
+
 func TestWorkspaceRejectsRedirectedRoot(t *testing.T) {
 	outside := batchFixture(t, "old")
 	alias := filepath.Join(t.TempDir(), "workspace")
@@ -79,6 +132,7 @@ func TestWorkspaceRejectsRedirectedRoot(t *testing.T) {
 			t.Fatal(r)
 		}
 	}
+	requirePathAbsent(t, filepath.Join(filepath.Dir(outside), "nested"))
 	checkBatchFile(t, outside, "old")
 }
 
