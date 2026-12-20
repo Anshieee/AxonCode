@@ -84,6 +84,27 @@ func TestLandlockInitializationStopsBeforeShell(t *testing.T) {
 	}
 }
 
+func TestLandlockTrampolineReportsFirstInvalidInput(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct{ encoded, want string }{
+		{"not-base64", "可写目录编码无效"},
+		{encodeWritableRoots([]string{dir}), "无效的 shell 路径"},
+	} {
+		cmd, err := landlockShellCmd("echo ran > marker", dir, []string{dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Env = append(cmd.Env, sbxWritableEnv+"="+tc.encoded, sbxShellEnv+"=relative")
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 126 || !strings.Contains(string(out), tc.want) {
+			t.Fatalf("want exit 126 and %q, got %v: %s", tc.want, err, out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected marker: %v", err)
+		}
+	}
+}
+
 func TestBwrapPolicy(t *testing.T) {
 	roots := []string{"/work:a", "/tmp/a\nb"}
 	args := bwrapArgs("/custom/bin/sh", "echo ok", "/elsewhere", roots)

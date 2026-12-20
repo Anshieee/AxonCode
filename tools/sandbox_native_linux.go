@@ -158,7 +158,7 @@ func RunSandboxTrampolineIfRequested() {
 	}
 	shell := os.Getenv(sbxShellEnv)
 	roots, err := decodeWritableRoots(os.Getenv(sbxWritableEnv))
-	if !filepath.IsAbs(shell) {
+	if err == nil && !filepath.IsAbs(shell) {
 		err = fmt.Errorf("无效的 shell 路径 %q", shell)
 	}
 	if err == nil {
