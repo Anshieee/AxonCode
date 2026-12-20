@@ -52,6 +52,14 @@ go tool cover -html=coverage.out
 - Omit `-short` to run local model and real LSP integration tests (may download models).
 - To run live API tests (consumes model credits), set `AXON_LIVE_GOAL=1` and run `go test -v ./app -run TestLiveGoal`.
 
+## Agent end-to-end replay
+
+Run `go test -count=1 -v ./agent -run '^TestAgentReplay$'` or select a single task with `-run '^TestAgentReplay$/^edit_conflict$'`. Replay runs under `-short` without API credentials. Live model evaluation uses the separate command above.
+
+Each task runs in a temporary project. The local provider checks the previous tool result and call ID before sending the next response. The cross-file and diagnostic tasks run Go tests through Bash to verify recovery from a failing assertion and a compiler error. The other tasks cover invalid arguments, conflicting edits, context compression and resuming after child cancellation.
+
+Add cases to `replayTasks` in `agent/replay_test.go`. Use relative paths and synthetic data. Keep personal paths, credentials and real conversations out of fixtures. Supply initial files in `files` and only expected changes in `want`. All other files must remain unchanged. The CI summary shows model requests (including compression and child requests), tool calls, elapsed time and the first failing step per task. Set `AXONCODE_REPLAY_REPORT` to a file path to save the same Markdown report locally.
+
 ## Continuous Integration
 
 - [CI](https://github.com/Lzcwbcgs/AxonCode/actions/workflows/ci.yml) runs on pushes and PRs. Docs-only PRs run path filtering and summary checks only (embedded skill changes still trigger full checks).
