@@ -66,11 +66,12 @@ func (v *FileVersions) EditFile(args map[string]any) ToolResult {
 	}
 	replaceAll, _ := args["replace_all"].(bool)
 
-	absPath, err := confineToWorkspace(path)
+	target, err := confineToWorkspace(path)
 	if err != nil {
 		return ToolResult{Output: err.Error(), Success: false}
 	}
-	version, data, err := v.snapshot(path, absPath, false)
+	defer target.close()
+	version, data, err := v.snapshot(path, target, false)
 	if err != nil {
 		if errors.Is(err, errFileConflict) {
 			return ToolResult{Output: err.Error()}
@@ -99,13 +100,13 @@ func (v *FileVersions) EditFile(args map[string]any) ToolResult {
 	if out == string(data) {
 		return ToolResult{Output: "错误: 替换后内容未变，请重新 Read 并检查 new_string"}
 	}
-	if err := v.commit(path, absPath, version, out); err != nil {
+	if err := v.commit(path, target, version, out); err != nil {
 		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err)}
 	}
 	editLineCache.Store(editLineKey(path, oldStr), match.Line)
 
 	return ToolResult{
-		Output:  fmt.Sprintf("已替换 %d 处（%s） -> %s", len(match.edits), match.Message, absPath),
+		Output:  fmt.Sprintf("已替换 %d 处（%s） -> %s", len(match.edits), match.Message, target.abs),
 		Success: true,
 	}
 }

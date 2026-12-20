@@ -6,18 +6,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync/atomic"
 )
 
-// 沙箱:约束工具对系统的影响。两种模式(无 off,始终在):
+// 沙箱:约束工具对系统的影响。隔离模式(可显式关闭):
 //   - native(默认):用 OS 机制做**文件写禁闭 + 进程隔离**——macOS 用 Seatbelt(sandbox-exec)、
 //     Linux 用 bubblewrap(bwrap):命令只能写 workspace + 临时/缓存目录,host 其余只读;读和网络不限。
 //     这是 OS 强制的真边界(Bash 也越不出去)。详见 sandbox_native*.go。
 //     无可用 OS 机制的平台(Windows 等)退回软黑名单(nativePolicyCheck)兜底,仅防明显危险命令。
 //   - docker:Bash 命令在容器里跑(完整隔离,跑不可信代码用)。
 //
-// 此外,不分模式:axoncode 自己的写文件工具(Write/Edit)经 confineToWorkspace 强制只写 workspace 内
+// 启用隔离时,axoncode 自己的写文件工具(Write/Edit)经 confineToWorkspace 强制只写 workspace 内
 // (落盘由 Go 亲手做,任何平台都生效)。
 //
 // 切换:TUI 的 /sandbox 命令;Bash 执行前在 RunCommand 里过 SandboxCheck,执行时由 sandboxCmd 套隔离。
@@ -115,7 +114,7 @@ func sandboxCmd(command, cwd string) (*exec.Cmd, error) {
 
 // Write 可以新建多级目录。只拼回不存在的路径分量；遇到悬空链接时
 // 必须拒绝，否则 Write 可能跟随该链接在工作区外创建文件。
-// 此处不固定父目录句柄，无法防止外部进程在解析与写入之间替换目录。
+// 这里只负责规范化路径；实际写入由 os.Root 约束。
 func physicalWritePath(abs string) (string, error) {
 	parent := abs
 	for {
@@ -137,34 +136,6 @@ func physicalWritePath(abs string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(real, suffix), nil
-}
-
-// confineToWorkspace 用物理路径检查归属，并将同一路径交给文件锁和实际读写。
-// 这是 axoncode 写文件工具(Write/Edit)能"真正强制"的边界:落盘由 axoncode 自己在 Go 里做,
-// 不像 Bash 命令只能看字符串。两种沙箱模式下都生效(文件工具始终写宿主,理应锁在 workspace)。
-// workspace 未注入时(启动时必注入,极少触发)退化为放行,不阻断正常使用。
-func confineToWorkspace(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", fmt.Errorf("路径错误: %v", err)
-	}
-	target, err := physicalWritePath(abs)
-	if err != nil {
-		return "", err
-	}
-	ws := sbWorkspace.Load()
-	if CurrentSandboxMode() == SandboxOff || ws == "" {
-		return target, nil
-	}
-	root, err := physicalExistingPath(ws)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(root, target)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("拒绝写入 workspace 外的文件:%s(沙箱只允许修改 workspace 内的文件)", abs)
-	}
-	return target, nil
 }
 
 // nativePolicyCheck 跑 native 黑名单。命中返回原因;否则放行。

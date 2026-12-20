@@ -207,6 +207,8 @@ func replayTools(steps []replayStep) []replayStep {
 func runReplay(t *testing.T, task replayTask, stats *replayStats) {
 	dir := t.TempDir()
 	t.Chdir(dir)
+	tools.SetSandboxWorkspace(dir)
+	t.Cleanup(func() { tools.SetSandboxWorkspace("") })
 	t.Setenv("AXONCODE_LSP", "off")
 	t.Setenv("GOWORK", "off")
 	t.Setenv("GOPROXY", "off")

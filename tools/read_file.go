@@ -49,7 +49,7 @@ func (v *FileVersions) ReadFile(args map[string]any) ToolResult {
 	if !info.Mode().IsRegular() {
 		return ToolResult{Output: "目标不是普通文件(管道/设备/符号链接环等),拒绝读取", Success: false}
 	}
-	info, data, err := limitedSnapshot(target, 10*1024*1024)
+	info, data, err := fileTarget{name: target}.snapshot(10 * 1024 * 1024)
 	if errors.Is(err, errSnapshotTooLarge) {
 		return ToolResult{Output: "文件过大（>10MB）", Success: false}
 	}

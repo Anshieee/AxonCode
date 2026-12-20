@@ -21,7 +21,7 @@ import (
 // 关键:全部 realpath 解析(跟符号链接)。macOS 的 /tmp→/private/tmp、Seatbelt 按真实路径匹配;
 // 不解析就会漏放行 → 正常命令(如 go build 写 $TMPDIR)被误杀。缓存目录也尽量从环境变量取(最准)。
 func nativeWritableRoots(cwd string) []string {
-	cand := []string{sbWorkspace.Load(), cwd}
+	cand := []string{sandboxWorkspace(), cwd}
 
 	// 临时目录(go/cc 等大量用)
 	cand = append(cand, os.TempDir(), "/tmp", "/private/tmp", "/var/tmp")

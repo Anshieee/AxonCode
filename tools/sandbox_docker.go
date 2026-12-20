@@ -19,9 +19,8 @@ import (
 const dockerMount = "/workspace" // 容器内挂载点
 
 var (
-	sbWorkspace atomic_string // 宿主 workspace 绝对路径(SetSandboxWorkspace 注入)
-	sbImage     atomic_string // 容器镜像(默认 ubuntu:24.04,/sandbox docker <image> 可换)
-	dockerMu    sync.Mutex    // 串行化容器生命周期操作
+	sbImage  atomic_string // 容器镜像(默认 ubuntu:24.04,/sandbox docker <image> 可换)
+	dockerMu sync.Mutex    // 串行化容器生命周期操作
 	// 只回收本次会话创建或启动的容器，避免影响同一工作区的其他进程。
 	createdContainers = make(map[string]bool)
 	startedContainers = make(map[string]bool)
@@ -35,15 +34,6 @@ type atomic_string struct {
 
 func (a *atomic_string) Store(s string) { a.mu.Lock(); a.v = s; a.mu.Unlock() }
 func (a *atomic_string) Load() string   { a.mu.RLock(); defer a.mu.RUnlock(); return a.v }
-
-// SetSandboxWorkspace 注入 workspace 绝对路径(docker 挂载 + cwd 换算用)。启动时调,同 SetCodeGraphRoot。
-func SetSandboxWorkspace(dir string) {
-	if abs, err := filepath.Abs(dir); err == nil {
-		sbWorkspace.Store(abs)
-	} else {
-		sbWorkspace.Store(dir)
-	}
-}
 
 // SandboxDockerImage 返回当前容器镜像(空则默认 ubuntu:24.04)。
 func SandboxDockerImage() string {
@@ -79,7 +69,7 @@ func EnsureDockerContainer() (string, error) {
 	dockerMu.Lock()
 	defer dockerMu.Unlock()
 
-	ws := sbWorkspace.Load()
+	ws := sandboxWorkspace()
 	if ws == "" {
 		return "", fmt.Errorf("workspace 未设置,无法挂载")
 	}
@@ -161,7 +151,7 @@ func StopSandboxContainer() {
 
 // containerWorkdir 把宿主 cwd 换算成容器内路径(挂载点下)。cwd 为空或不在 workspace 内 → /workspace。
 func containerWorkdir(cwd string) string {
-	ws := sbWorkspace.Load()
+	ws := sandboxWorkspace()
 	if cwd == "" || ws == "" {
 		return dockerMount
 	}

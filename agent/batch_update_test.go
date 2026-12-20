@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"axoncode/tools"
 )
 
 func TestBatchUpdateDiagnostics(t *testing.T) {
@@ -20,6 +22,8 @@ func TestBatchUpdateDiagnostics(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "file.txt")
+			tools.SetSandboxWorkspace(filepath.Dir(path))
+			t.Cleanup(func() { tools.SetSandboxWorkspace("") })
 			if err := os.WriteFile(path, []byte(tc.source), 0600); err != nil {
 				t.Fatal(err)
 			}
