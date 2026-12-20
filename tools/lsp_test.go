@@ -44,6 +44,7 @@ func graphFixture(t *testing.T) string {
 		}
 	}
 	prev := cgIndex
+	commandWorkspace(t, root)
 	SetCodeGraphRoot(root)
 	t.Cleanup(func() { CloseLSP(); cgIndex = prev })
 	return root

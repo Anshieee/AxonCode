@@ -33,20 +33,33 @@ import (
 const (
 	sbxTrampolineEnv = "AXONCODE_SBX_LANDLOCK" // =1 标记本进程是 Landlock 跳板
 	sbxWritableEnv   = "AXONCODE_SBX_WRITABLE" // NUL 分隔的路径字节经 base64 编码
-	sbxCmdEnv        = "AXONCODE_SBX_CMD"      // 要执行的 shell 命令
+	sbxShellEnv      = "AXONCODE_SBX_SHELL"
+	sbxCmdEnv        = "AXONCODE_SBX_CMD" // 要执行的 shell 命令
 )
+
+var linuxShell = sync.OnceValues(func() (string, error) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		return "", fmt.Errorf("Linux 原生沙箱无法定位 sh: %w", err)
+	}
+	if !filepath.IsAbs(sh) {
+		return "", fmt.Errorf("Linux 原生沙箱需要 sh 的绝对路径: %q", sh)
+	}
+	return sh, nil
+})
 
 var nativeBackend = sync.OnceValues(func() (nativeLauncher, error) {
 	// 探测和执行使用同一可执行文件，不随命令的 cwd 或后续 PATH 变化。
+	shell, err := linuxShell()
+	if err != nil {
+		return nil, err
+	}
 	bin, err := exec.LookPath("bwrap")
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		err = exec.CommandContext(ctx, bin, "--ro-bind", "/", "/", "--proc", "/proc",
-			"--unshare-pid", "--unshare-uts", "--unshare-ipc", "/bin/true").Run()
+		err = probeBwrap(bin, shell)
 		if err == nil {
 			return func(command, cwd string, roots []string) (*exec.Cmd, error) {
-				return bwrapShellCmd(bin, command, cwd, roots), nil
+				return exec.Command(bin, bwrapArgs(shell, command, cwd, roots)...), nil
 			}, nil
 		}
 	}
@@ -68,8 +81,20 @@ func landlockABIVersion() int {
 	return int(r)
 }
 
-// bwrapShellCmd 构造在 bwrap 沙箱里跑命令的 *exec.Cmd。
-func bwrapShellCmd(bin, command, cwd string, roots []string) *exec.Cmd {
+func probeBwrap(bin, shell string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, bwrapArgs(shell, ":", "", nil)...).CombinedOutput()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func bwrapArgs(shell, command, cwd string, roots []string) []string {
 	args := []string{
 		"--ro-bind", "/", "/", // 整个根只读
 		"--dev", "/dev", // 干净的 /dev
@@ -84,8 +109,7 @@ func bwrapShellCmd(bin, command, cwd string, roots []string) *exec.Cmd {
 	if cwd != "" {
 		args = append(args, "--chdir", cwd)
 	}
-	args = append(args, "/bin/sh", "-c", command)
-	return exec.Command(bin, args...)
+	return append(args, shell, "-c", command)
 }
 
 // Unix 文件名允许冒号、换行和非 UTF-8 字节，只有 NUL 不可能出现在路径中。
@@ -108,6 +132,10 @@ func decodeWritableRoots(encoded string) ([]string, error) {
 }
 
 func landlockShellCmd(command, cwd string, roots []string) (*exec.Cmd, error) {
+	shell, err := linuxShell()
+	if err != nil {
+		return nil, err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("Landlock 跳板定位失败: %w", err)
@@ -116,6 +144,7 @@ func landlockShellCmd(command, cwd string, roots []string) (*exec.Cmd, error) {
 	c.Dir = cwd
 	c.Env = append(c.Environ(),
 		sbxTrampolineEnv+"=1",
+		sbxShellEnv+"="+shell,
 		sbxWritableEnv+"="+encodeWritableRoots(roots),
 		sbxCmdEnv+"="+command,
 	)
@@ -127,7 +156,11 @@ func RunSandboxTrampolineIfRequested() {
 	if os.Getenv(sbxTrampolineEnv) != "1" {
 		return
 	}
+	shell := os.Getenv(sbxShellEnv)
 	roots, err := decodeWritableRoots(os.Getenv(sbxWritableEnv))
+	if !filepath.IsAbs(shell) {
+		err = fmt.Errorf("无效的 shell 路径 %q", shell)
+	}
 	if err == nil {
 		// no_new_privs 与 Landlock 域是线程属性。限制和 exec 必须使用同一个
 		// OS 线程，失败直接退出，绝不把受限线程交还给 Go 调度器。
@@ -142,7 +175,8 @@ func RunSandboxTrampolineIfRequested() {
 	os.Unsetenv(sbxTrampolineEnv)
 	os.Unsetenv(sbxWritableEnv)
 	os.Unsetenv(sbxCmdEnv)
-	if err := syscall.Exec("/bin/sh", []string{"sh", "-c", command}, os.Environ()); err != nil {
+	os.Unsetenv(sbxShellEnv)
+	if err := syscall.Exec(shell, []string{"sh", "-c", command}, os.Environ()); err != nil {
 		fmt.Fprintln(os.Stderr, "Landlock 沙箱启动 shell 失败:", err)
 		os.Exit(127)
 	}

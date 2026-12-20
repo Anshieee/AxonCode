@@ -86,11 +86,11 @@ func TestLandlockInitializationStopsBeforeShell(t *testing.T) {
 
 func TestBwrapPolicy(t *testing.T) {
 	roots := []string{"/work:a", "/tmp/a\nb"}
-	cmd := bwrapShellCmd("/usr/bin/bwrap", "echo ok", "/elsewhere", roots)
-	i := slices.Index(cmd.Args, "--bind")
-	want := []string{"--bind", roots[0], roots[0], "--bind", roots[1], roots[1], "--chdir", "/elsewhere", "/bin/sh", "-c", "echo ok"}
-	if i < 0 || !slices.Equal(cmd.Args[i:], want) {
-		t.Fatalf("unexpected arguments %q", cmd.Args)
+	args := bwrapArgs("/custom/bin/sh", "echo ok", "/elsewhere", roots)
+	i := slices.Index(args, "--bind")
+	want := []string{"--bind", roots[0], roots[0], "--bind", roots[1], roots[1], "--chdir", "/elsewhere", "/custom/bin/sh", "-c", "echo ok"}
+	if i < 0 || !slices.Equal(args[i:], want) {
+		t.Fatalf("unexpected arguments %q", args)
 	}
 }
 
@@ -99,10 +99,28 @@ func TestBwrapWriteBoundary(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	if err := bwrapShellCmd(bin, ":", "", nil).Run(); err != nil {
+	shell, err := linuxShell()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := probeBwrap(bin, shell); err != nil {
 		t.Skipf("bwrap unavailable: %v", err)
 	}
 	testNativeWriteBoundary(t, func(command, cwd string, roots []string) (*exec.Cmd, error) {
-		return bwrapShellCmd(bin, command, cwd, roots), nil
+		return exec.Command(bin, bwrapArgs(shell, command, cwd, roots)...), nil
 	})
+}
+
+func TestBwrapProbeDiagnostic(t *testing.T) {
+	shell, err := linuxShell()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(bin, []byte("#!"+shell+"\necho namespace-unavailable >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeBwrap(bin, shell); err == nil || !strings.Contains(err.Error(), "namespace-unavailable") {
+		t.Fatal(err)
+	}
 }

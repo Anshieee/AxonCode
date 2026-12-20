@@ -46,12 +46,16 @@ func closeServersLocked() {
 }
 
 func lspCommand(mode SandboxMode, root, exe string, args ...string) *exec.Cmd {
+	return lspWorkspaceCommand(mode, sbWorkspace.Load(), root, exe, args...)
+}
+
+func lspWorkspaceCommand(mode SandboxMode, ws *workspaceConfig, root, exe string, args ...string) *exec.Cmd {
 	if mode == SandboxNative && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 		parts := append([]string{exe}, args...)
 		for i, s := range parts {
 			parts[i] = "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 		}
-		cmd, err := nativeShellCmd("exec "+strings.Join(parts, " "), root)
+		cmd, err := nativeShellCmd("exec "+strings.Join(parts, " "), root, ws)
 		if err != nil {
 			// LSP 的命令工厂只返回 *exec.Cmd，由 Start 将启动错误交给调用方。
 			return &exec.Cmd{Err: err}
@@ -84,7 +88,8 @@ func ProbeLSP(out io.Writer, server string, mode SandboxMode) int {
 		mode = SandboxNative
 	}
 	return lsp.Probe(out, server, func(root, exe string, args ...string) *exec.Cmd {
-		cmd := lspCommand(mode, root, exe, args...)
+		// Probe 创建并清理独立临时项目，不改变进程的工作区授权。
+		cmd := lspWorkspaceCommand(mode, newWorkspaceConfig(root), root, exe, args...)
 		setPgid(cmd)
 		return cmd
 	}, killProc)

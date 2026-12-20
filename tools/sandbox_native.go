@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +19,7 @@ import (
 // Linux/macOS 探测或初始化失败必须中止，不能改用不受限的 shell。
 type nativeLauncher func(command, cwd string, writable []string) (*exec.Cmd, error)
 
-func nativeShellCmd(command, cwd string) (*exec.Cmd, error) {
+func nativeShellCmd(command, cwd string, ws *workspaceConfig) (*exec.Cmd, error) {
 	launch, err := nativeBackend()
 	if err != nil {
 		return nil, err
@@ -28,7 +27,7 @@ func nativeShellCmd(command, cwd string) (*exec.Cmd, error) {
 	if launch == nil {
 		return plainShellCmd(command, cwd), nil
 	}
-	roots, err := nativeWritableRoots()
+	roots, err := nativeWritableRoots(ws)
 	if err != nil {
 		return nil, err
 	}
@@ -36,8 +35,12 @@ func nativeShellCmd(command, cwd string) (*exec.Cmd, error) {
 }
 
 // cwd 只用于启动进程。授权来自配置的工作区和宿主的临时、缓存目录。
-func nativeWritableRoots() ([]string, error) {
-	cand := []string{sbWorkspace.Load()}
+func nativeWritableRoots(ws *workspaceConfig) ([]string, error) {
+	workspace, err := ws.nativeRoot()
+	if err != nil {
+		return nil, err
+	}
+	var cand []string
 
 	// 临时目录(go/cc 等大量用)
 	cand = append(cand, os.TempDir(), "/tmp", "/private/tmp", "/var/tmp")
@@ -63,39 +66,22 @@ func nativeWritableRoots() ([]string, error) {
 		}
 	}
 
-	// realpath 解析 + 去空 + 去重
-	seen := map[string]bool{}
-	out := make([]string, 0, len(cand))
-	for i, p := range cand {
-		if p == "" {
-			continue
-		}
-		// 相对缓存路径会随工作目录改变，不作为授权依据。
+	// 可选目录须已存在，不为不存在或相对于当前目录的路径预授权。
+	seen := map[string]bool{workspace: true}
+	out := []string{workspace}
+	for _, p := range cand {
 		if !filepath.IsAbs(p) {
-			if i == 0 {
-				return nil, fmt.Errorf("原生沙箱工作区必须是绝对路径: %q", p)
-			}
 			continue
 		}
 		rp, err := filepath.EvalSymlinks(p)
-		if err == nil {
-			var info os.FileInfo
-			info, err = os.Stat(rp)
-			if err == nil && !info.IsDir() {
-				err = fmt.Errorf("不是目录")
-			}
+		if err != nil || seen[rp] {
+			continue
 		}
-		if err != nil {
-			// 可选缓存可能尚未创建，不为不存在的路径预授权。
-			if i != 0 {
-				continue
-			}
-			return nil, fmt.Errorf("原生沙箱工作区不可用 %q: %w", p, err)
+		if info, err := os.Stat(rp); err != nil || !info.IsDir() {
+			continue
 		}
-		if !seen[rp] {
-			seen[rp] = true
-			out = append(out, rp)
-		}
+		seen[rp] = true
+		out = append(out, rp)
 	}
 	return out, nil
 }

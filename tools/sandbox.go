@@ -115,7 +115,7 @@ func sandboxCmd(command, cwd string) (*exec.Cmd, error) {
 	case SandboxOff:
 		return plainShellCmd(command, cwd), nil
 	default: // native
-		return nativeShellCmd(command, cwd)
+		return nativeShellCmd(command, cwd, sbWorkspace.Load())
 	}
 }
 
@@ -162,7 +162,7 @@ func confineToWorkspace(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ws := sbWorkspace.Load()
+	ws := sandboxWorkspace()
 	if CurrentSandboxMode() == SandboxOff || ws == "" {
 		return target, nil
 	}
