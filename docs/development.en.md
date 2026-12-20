@@ -56,7 +56,9 @@ go tool cover -html=coverage.out
 
 Run `go test -count=1 -v ./agent -run '^TestAgentReplay$'` or select a single task with `-run '^TestAgentReplay$/^edit_conflict$'`. Replay runs under `-short` without API credentials. Live model evaluation uses the separate command above.
 
-Each task runs in a temporary project. The local provider checks the previous tool result and call ID before sending the next response. The cross-file and diagnostic tasks run Go tests through Bash to verify recovery from a failing assertion and a compiler error. The other tasks cover invalid arguments, conflicting edits, context compression and resuming after child cancellation.
+Each task runs in a temporary project. The local provider checks the previous tool result, call ID and arguments in history before sending the next response. The cross-file task runs Go tests through Bash to verify recovery from a failing assertion. The `diagnostic_repair` task uses Go compiler diagnostics from `go test` with LSP disabled. The separate LSP runtime matrix below covers language server diagnostics.
+
+The argument task checks a wrong field type, completion of truncated JSON and preservation of irreparable input. The compression task checks every tool call and result in the summarized and retained portions. Insert `replayCompress` or `replayCancelChild` between tool steps to script a summary request or cancel an active child request. The cancellation task resumes from the existing history.
 
 Add cases to `replayTasks` in `agent/replay_test.go`. Use relative paths and synthetic data. Keep personal paths, credentials and real conversations out of fixtures. Supply initial files in `files` and only expected changes in `want`. All other files must remain unchanged. The CI summary shows model requests (including compression and child requests), tool calls, elapsed time and the first failing step per task. Set `AXONCODE_REPLAY_REPORT` to a file path to save the same Markdown report locally.
 

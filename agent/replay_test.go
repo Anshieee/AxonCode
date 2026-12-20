@@ -24,20 +24,30 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// Each step is one streamed tool call. Only the provider is simulated.
-// The next request must carry the real result before playback can advance.
+type replayKind int
+
+const (
+	replayTool replayKind = iota
+	replayCompress
+	replayCancelChild
+	replayFinish
+)
+
+// Each step consumes one HTTP request. A tool response must make it back
+// to the provider before the next main agent step can advance.
 type replayStep struct {
-	tool, args string
-	fails      bool
-	contains   string
-	before     func() error
+	kind        replayKind
+	tool, args  string
+	historyArgs string
+	fails       bool
+	contains    string
+	before      func() error
 }
 
 type replayTask struct {
-	name, prompt         string
-	files, want          map[string]string
-	steps                []replayStep
-	compact, cancelChild bool
+	name, prompt string
+	files, want  map[string]string
+	steps        []replayStep
 }
 
 func replayTasks() []replayTask {
@@ -68,7 +78,10 @@ func TestValue(t *testing.T) {
 		{
 			name: "invalid_arguments", prompt: "Change value to 2.",
 			steps: []replayStep{
-				{tool: "Write", args: `{"path":"value.go","content":!}`, fails: true, contains: "参数解析失败"},
+				{tool: "Write", args: `{"path":"value.go","content":!}`, fails: true, contains: "参数解析失败",
+					historyArgs: `{"_raw":"{\"path\":\"value.go\",\"content\":!}"}`},
+				{tool: "Update", args: `{"path":"value.go","old_string":"return 1","new_string":2}`, fails: true, contains: "请提供字符串 new_string"},
+				{tool: "Read", args: `{"path":"value.go"`, fails: true, contains: "参数解析失败", historyArgs: read.args},
 				read, fix,
 			},
 			want: map[string]string{"value.go": fixed},
@@ -84,13 +97,14 @@ func TestValue(t *testing.T) {
 			want: map[string]string{"value.go": external + fixed},
 		},
 		{
-			name: "long_context", prompt: "Continue the previous change to value.", compact: true,
-			steps: []replayStep{read, fix}, want: map[string]string{"value.go": fixed},
+			name: "long_context", prompt: "Continue the previous change to value.",
+			steps: []replayStep{read, {kind: replayCompress}, fix}, want: map[string]string{"value.go": fixed},
 		},
 		{
-			name: "cancel_child", prompt: "Delegate inspection of value.", cancelChild: true,
+			name: "cancel_child", prompt: "Delegate inspection of value.",
 			steps: []replayStep{
 				{tool: "CreatePlan", args: `{"plans":[{"id":"inspect","title":"inspect-value","model":"flash"},{"id":"next","title":"must-not-run","depends_on":["inspect"]}]}`, fails: true, contains: "0/2"},
+				{kind: replayCancelChild},
 				read,
 			},
 		},
@@ -166,6 +180,30 @@ func TestAgentReplay(t *testing.T) {
 
 const replaySummary = "checkpoint-value-target-2"
 
+// The last result alone exceeds the 3,000-token retention budget. The five
+// earlier pairs belong in the summary, and the latest pair must survive.
+func replayHistory() []ChatMessage {
+	history := []ChatMessage{{Role: "user", Content: "old-prefix: set value to 2"}}
+	for _, id := range []string{"h0", "h1", "h2", "h3", "h4", "recent"} {
+		content := "earlier test output"
+		if id == "recent" {
+			content = strings.Repeat("coverage line 42 passed\n", 900)
+		}
+		history = append(history, asstCall(id, "Bash", `{"command":"go test"}`), toolMsg(id, "Bash", content))
+	}
+	return history
+}
+
+func replayTools(steps []replayStep) []replayStep {
+	var calls []replayStep
+	for _, step := range steps {
+		if step.kind == replayTool {
+			calls = append(calls, step)
+		}
+	}
+	return calls
+}
+
 func runReplay(t *testing.T, task replayTask, stats *replayStats) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -190,13 +228,22 @@ func runReplay(t *testing.T, task replayTask, stats *replayStats) {
 	defer stop()
 	first, cancel := context.WithCancel(ctx)
 	defer cancel()
+	calls := replayTools(task.steps)
+	task.steps = append(task.steps, replayStep{kind: replayFinish})
 	srv := httptest.NewServer(replayProvider(t, task, stats, cancel))
 	defer srv.Close()
 	cfg := ModelConfig{Flash: ModelEntry{BaseURL: srv.URL, Model: "replay", ContextWindow: 20000, MaxTokens: 1024}}
 	var history []ChatMessage
-	if task.compact {
-		history = bloatedHistory()
-		history[0].Content = "old-prefix: set value to 2"
+	wantCompactions := 0
+	cancelChild := false
+	for _, step := range task.steps {
+		switch step.kind {
+		case replayCompress:
+			wantCompactions++
+			history = replayHistory()
+		case replayCancelChild:
+			cancelChild = true
+		}
 	}
 	history = append(history, ChatMessage{Role: "user", Content: task.prompt})
 	var results, done, compactions int
@@ -208,13 +255,13 @@ func runReplay(t *testing.T, task replayTask, stats *replayStats) {
 			case ToolCallStartMsg:
 				i := stats.tools
 				stats.tools++
-				if i >= len(task.steps) || i != results || m.Name != task.steps[i].tool || m.Args != task.steps[i].args {
+				if i >= len(calls) || i != results || m.Name != calls[i].tool || m.Args != calls[i].args {
 					stats.fail(t, fmt.Sprintf("tool start %d", i+1), m.Name)
 				}
 			case ToolCallResultMsg:
 				i := results
 				results++
-				if i >= len(task.steps) || results != stats.tools || m.Name != task.steps[i].tool || m.Success == task.steps[i].fails || !strings.Contains(m.Output, task.steps[i].contains) {
+				if i >= len(calls) || results != stats.tools || m.Name != calls[i].tool || m.Success == calls[i].fails || !strings.Contains(m.Output, calls[i].contains) {
 					stats.fail(t, fmt.Sprintf("result %d %s", i+1, m.Name), m.Output)
 				}
 			case TaskStatusMsg:
@@ -246,24 +293,17 @@ func runReplay(t *testing.T, task replayTask, stats *replayStats) {
 		}
 	}
 	run(first)
-	wantRequests := len(task.steps) + 1
-	if task.cancelChild {
-		wantRequests++
+	if cancelChild {
 		if first.Err() != context.Canceled || done != 0 || results != 1 || !slices.Equal(child, []PlanStatus{PlanStatusRunning, PlanStatusFailed}) {
 			stats.fail(t, "child cancellation", child)
 		}
 		history = append(history, ChatMessage{Role: "user", Content: "Resume without delegation."})
 		run(ctx)
 	}
-	wantCompactions := 0
-	if task.compact {
-		wantRequests++
-		wantCompactions = 1
-	}
 	if compactions != wantCompactions {
 		stats.fail(t, "compaction count", compactions)
 	}
-	if int(stats.requests.Load()) != wantRequests || results != len(task.steps) || stats.tools != results {
+	if int(stats.requests.Load()) != len(task.steps) || results != len(calls) || stats.tools != results {
 		stats.fail(t, "call counts", fmt.Sprintf("%d requests, %d results", stats.requests.Load(), results))
 	}
 	if done != 1 || feedback.String() != "finished" || len(history) == 0 || history[len(history)-1].Role != "assistant" || history[len(history)-1].Content != "finished" {
@@ -280,6 +320,27 @@ func runReplay(t *testing.T, task replayTask, stats *replayStats) {
 	}
 }
 
+type replayMessage struct {
+	Role, Content string
+	ID            string     `json:"tool_call_id"`
+	Calls         []ToolCall `json:"tool_calls"`
+}
+
+// Check both sides of every pair. CutHistory may restore the user's
+// original prompt, so comparing the full message prefix would be incorrect.
+func hasReplayPairs(msgs []replayMessage, want ...string) bool {
+	var calls, results []string
+	for _, m := range msgs {
+		for _, call := range m.Calls {
+			calls = append(calls, call.ID)
+		}
+		if m.Role == "tool" {
+			results = append(results, m.ID)
+		}
+	}
+	return slices.Equal(calls, want) && slices.Equal(results, want)
+}
+
 func replayProvider(t *testing.T, task replayTask, stats *replayStats, cancel context.CancelFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		n := int(stats.requests.Add(1))
@@ -289,11 +350,7 @@ func replayProvider(t *testing.T, task replayTask, stats *replayStats, cancel co
 		}
 		var req struct {
 			Stream   bool
-			Messages []struct {
-				Role, Content string
-				ID            string     `json:"tool_call_id"`
-				Calls         []ToolCall `json:"tool_calls"`
-			}
+			Messages []replayMessage
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) < 2 {
 			reject("invalid conversation")
@@ -305,8 +362,15 @@ func replayProvider(t *testing.T, task replayTask, stats *replayStats, cancel co
 			reject("missing user task")
 			return
 		}
-		if task.compact && n == 2 {
-			if req.Stream || !strings.Contains(last.Content, "checkpoint") || !strings.Contains(msgs[1].Content, "old-prefix") {
+		if n > len(task.steps) {
+			reject("unexpected request")
+			return
+		}
+		step := task.steps[n-1]
+		prior := task.steps[:n-1]
+		if step.kind == replayCompress {
+			if req.Stream || !strings.Contains(last.Content, "checkpoint") || !strings.Contains(msgs[1].Content, "old-prefix") ||
+				!hasReplayPairs(msgs, "h0", "h1", "h2", "h3", "h4") {
 				reject("wrong compression input")
 				return
 			}
@@ -318,7 +382,7 @@ func replayProvider(t *testing.T, task replayTask, stats *replayStats, cancel co
 			reject("expected stream")
 			return
 		}
-		if task.cancelChild && n == 2 {
+		if step.kind == replayCancelChild {
 			if last.Content != "inspect-value" {
 				reject("expected child request")
 				return
@@ -331,54 +395,51 @@ func replayProvider(t *testing.T, task replayTask, stats *replayStats, cancel co
 			}
 			return
 		}
-		i := n - 1
-		if n > 2 && (task.compact || task.cancelChild) {
-			i--
-		}
-		if i > len(task.steps) {
-			reject("unexpected request")
-			return
-		}
-		if task.compact && i > 0 {
+		previous := replayTools(prior)
+		i := len(previous)
+		if slices.ContainsFunc(prior, func(s replayStep) bool { return s.kind == replayCompress }) {
 			if !strings.Contains(msgs[0].Content, replaySummary) {
 				reject("missing checkpoint")
 				return
 			}
-			for _, m := range msgs {
-				// CutHistory can restore the original user task, but the
-				// summarized tool results must no longer be in the request.
-				if m.ID == "h0" {
-					reject("stale prefix")
-					return
-				}
+			want := []string{"recent"}
+			for k := range previous {
+				want = append(want, fmt.Sprintf("call%d", k+1))
+			}
+			if !hasReplayPairs(msgs, want...) {
+				reject("wrong history retained after compression")
+				return
 			}
 		}
 		if i > 0 {
 			j := len(msgs) - 1
-			if task.cancelChild && i == 1 {
+			if prior[len(prior)-1].kind == replayCancelChild {
 				if last.Role != "user" || !strings.Contains(last.Content, "Resume") {
 					reject("missing continuation")
 					return
 				}
 				j--
 			}
-			prev := task.steps[i-1]
+			prev := previous[i-1]
 			if j < 1 || msgs[j].Role != "tool" || msgs[j].ID != fmt.Sprintf("call%d", i) || msgs[j].Content == "" || !strings.Contains(msgs[j].Content, prev.contains) {
 				reject("missing tool feedback")
 				return
 			}
 			calls := msgs[j-1].Calls
-			if len(calls) != 1 || calls[0].ID != msgs[j].ID || calls[0].Function.Name != prev.tool || !json.Valid([]byte(calls[0].Function.Arguments)) {
+			wantArgs := prev.historyArgs
+			if wantArgs == "" {
+				wantArgs = prev.args
+			}
+			if len(calls) != 1 || calls[0].ID != msgs[j].ID || calls[0].Function.Name != prev.tool || calls[0].Function.Arguments != wantArgs || !json.Valid([]byte(calls[0].Function.Arguments)) {
 				reject("invalid tool history")
 				return
 			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		finish := "stop"
-		if i == len(task.steps) {
+		if step.kind == replayFinish {
 			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"finished"}}]}`+"\n\n")
 		} else {
-			step := task.steps[i]
 			if step.before != nil {
 				if err := step.before(); err != nil {
 					reject(err.Error())
@@ -392,7 +453,7 @@ func replayProvider(t *testing.T, task replayTask, stats *replayStats, cancel co
 			fmt.Fprintf(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":%q}}]}}]}`+"\n\n", step.args[mid:])
 		}
 		tokens := 100
-		if task.compact && n == 1 {
+		if n < len(task.steps) && task.steps[n].kind == replayCompress {
 			tokens = 18000
 		}
 		fmt.Fprintf(w, `data: {"choices":[{"delta":{},"finish_reason":%q}],"usage":{"prompt_tokens":%d}}`+"\n\ndata: [DONE]\n\n", finish, tokens)

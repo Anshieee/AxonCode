@@ -56,7 +56,9 @@ go tool cover -html=coverage.out
 
 运行 `go test -count=1 -v ./agent -run '^TestAgentReplay$'`，或用 `-run '^TestAgentReplay$/^edit_conflict$'` 单独复现编辑冲突。回放包含在 `-short` 测试中，无需 API Key。真实模型评估沿用上面的独立入口。
 
-每项任务在临时目录运行。回放服务检查上一条工具结果和调用 ID，再返回下一段模型响应。跨文件修复和诊断纠错通过 Bash 运行临时项目的 Go 测试，分别验证失败断言和编译错误得到修复。其余任务覆盖错误参数、编辑冲突、长上下文压缩和子 Agent 取消后续跑。
+每项任务在临时目录运行。回放服务检查上一条工具结果、调用 ID 和历史参数，再返回下一段模型响应。跨文件修复通过 Bash 运行临时项目的 Go 测试，验证失败断言得到修复。`diagnostic_repair` 使用 `go test` 返回的 Go 编译器诊断，回放期间关闭 LSP。语言服务器诊断由下文的真实 LSP 矩阵单独验证。
+
+工具参数场景覆盖字段类型错误、截断 JSON 补全和无法修复的原文保留。长上下文场景核对摘要请求和保留区的全部工具调用与结果。脚本在工具步骤之间显式插入 `replayCompress` 或 `replayCancelChild`，分别表示摘要请求和要取消的子 Agent 请求。取消后使用原历史续跑。
 
 在 `agent/replay_test.go` 的 `replayTasks` 中添加任务。用相对路径和合成数据，避免放入真实会话、密钥或本机路径。`files` 提供初始文件，`want` 只列出预期改动，其余文件必须保持原样。CI 摘要按任务列出模型请求数（含压缩和子请求）、工具调用数、耗时和首个失败步骤。设置 `AXONCODE_REPLAY_REPORT` 可以把同一份 Markdown 报告写到指定文件。
 
