@@ -50,17 +50,25 @@ jobs:
             go build -tags no_web -o "$RUNNER_TEMP/axoncode-tui" .
           fi
       - name: Unit and offline regression tests
+        env:
+          AXONCODE_REPLAY_REPORT: ${{ runner.temp }}/agent-replay.md
         run: |
           flags=()
           if [[ "$RUNNER_OS" == Linux ]]; then
             flags+=(-coverprofile=coverage.out)
           fi
           go test -short -count=1 -timeout 5m "${flags[@]}" ./... 2>&1 | tee tests.log
+          test -s "$RUNNER_TEMP/agent-replay.md"
       - name: Test summary
         if: always()
         run: |
           echo "### $RUNNER_OS/$RUNNER_ARCH native checks — ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
           echo "Offline tests only. Real LSP coverage is reported by the LSP runtime matrix." >> "$GITHUB_STEP_SUMMARY"
+          if [[ -s "$RUNNER_TEMP/agent-replay.md" ]]; then
+            cat "$RUNNER_TEMP/agent-replay.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Agent replay report missing. Check the test log." >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [[ -f tests.log ]]; then
             awk '$1 == "ok" { ok++ } $1 == "FAIL" && NF > 1 { failed++ }
                  END { printf "Packages passed: %d, failed: %d\n", ok, failed }' tests.log >> "$GITHUB_STEP_SUMMARY"
