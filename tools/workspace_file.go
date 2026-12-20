@@ -83,10 +83,13 @@ func (t fileTarget) mkdirParents() error {
 
 func (t fileTarget) temp() (*os.File, string, error) {
 	dir := filepath.Dir(t.name)
-	name := filepath.Join(dir, ".axon-update-"+rand.Text())
-	tmp := t
-	tmp.name = name
-	f, err := tmp.open(os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	leaf := ".axon-update-" + rand.Text()
+	name := filepath.Join(dir, leaf)
+	if t.root == nil {
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+		return f, name, err
+	}
+	f, err := createRootTemp(t.root, dir, leaf)
 	return f, name, err
 }
 
