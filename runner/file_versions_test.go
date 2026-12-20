@@ -16,6 +16,8 @@ func TestFileVersionsRunnerScope(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	workspace := t.TempDir()
+	tools.SetSandboxWorkspace(workspace)
+	t.Cleanup(func() { tools.SetSandboxWorkspace("") })
 	manager := func() *session.Manager {
 		s, err := session.New(workspace)
 		if err != nil {

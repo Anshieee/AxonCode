@@ -9,14 +9,9 @@ import (
 // withTempWorkspace 把工作区切到临时目录,测试结束还原 —— Write 受 confineToWorkspace 约束。
 func withTempWorkspace(t *testing.T) {
 	t.Helper()
-	prev, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd: %v", err)
-	}
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatalf("chdir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(prev) })
+	dir := t.TempDir()
+	useWorkspace(t, dir)
+	t.Chdir(dir)
 }
 
 // withLimit 临时设置上限,测试结束还原(writeLimit 是包级状态)。

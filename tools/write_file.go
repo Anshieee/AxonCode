@@ -63,19 +63,20 @@ func (v *FileVersions) WriteFile(args map[string]any) ToolResult {
 		return ToolResult{Output: writeTooLargeMsg(len(content), limit), Success: false}
 	}
 
-	absPath, err := confineToWorkspace(path)
+	target, err := confineToWorkspace(path)
 	if err != nil {
 		return ToolResult{Output: err.Error(), Success: false}
 	}
-	version, _, err := v.snapshot(path, absPath, true)
+	defer target.close()
+	version, _, err := v.snapshot(path, target, true)
 	if err != nil {
 		return ToolResult{Output: err.Error()}
 	}
-	if err := v.commit(path, absPath, version, content); err != nil {
+	if err := v.commit(path, target, version, content); err != nil {
 		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err)}
 	}
 	return ToolResult{
-		Output:  fmt.Sprintf("已写入 %s (%d bytes)", absPath, len(content)),
+		Output:  fmt.Sprintf("已写入 %s (%d bytes)", target.abs, len(content)),
 		Success: true,
 	}
 }
