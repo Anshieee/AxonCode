@@ -15,6 +15,7 @@ func processAlive(pid int) bool { return syscall.Kill(pid, 0) == nil }
 // 后台进程全生命周期:启动→读到输出且状态为运行中→KillBash 后进程真的死了。
 func TestBackgroundLifecycle(t *testing.T) {
 	// 一个常驻进程:每 50ms 打一行,永不退出。
+	useWorkspace(t, t.TempDir())
 	res := RunCommand(map[string]any{
 		"command":           "i=0; while true; do echo line$i; i=$((i+1)); sleep 0.05; done",
 		"run_in_background": true,
@@ -68,6 +69,7 @@ func TestBackgroundLifecycle(t *testing.T) {
 
 // run_in_background:true 走后台启动并立即返回句柄,不阻塞。
 func TestRunCommandBackgroundStart(t *testing.T) {
+	useWorkspace(t, t.TempDir())
 	res := RunCommand(map[string]any{
 		"command":           "echo hi",
 		"run_in_background": true,
@@ -80,6 +82,7 @@ func TestRunCommandBackgroundStart(t *testing.T) {
 
 // 杀一个已自行退出的后台进程应是干净的成功,而非报 "process already finished"(F2)。
 func TestKillBashAfterNaturalExit(t *testing.T) {
+	useWorkspace(t, t.TempDir())
 	res := RunCommand(map[string]any{
 		"command":           "echo hi", // 立即退出
 		"run_in_background": true,

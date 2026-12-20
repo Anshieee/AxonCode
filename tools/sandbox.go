@@ -9,12 +9,9 @@ import (
 	"sync/atomic"
 )
 
-// 沙箱:约束工具对系统的影响。隔离模式(可显式关闭):
-//   - native(默认):用 OS 机制做**文件写禁闭 + 进程隔离**——macOS 用 Seatbelt(sandbox-exec)、
-//     Linux 用 bubblewrap(bwrap):命令只能写 workspace + 临时/缓存目录,host 其余只读;读和网络不限。
-//     这是 OS 强制的真边界(Bash 也越不出去)。详见 sandbox_native*.go。
-//     无可用 OS 机制的平台(Windows 等)退回软黑名单(nativePolicyCheck)兜底,仅防明显危险命令。
-//   - docker:Bash 命令在容器里跑(完整隔离,跑不可信代码用)。
+// native 在 macOS 使用 Seatbelt，Linux 优先使用 bubblewrap，其次使用 Landlock。
+// 这两个平台无法建立隔离时拒绝启动。Windows 等没有原生后端的平台保留软策略。
+// docker 在容器中执行命令。off 显式关闭隔离。
 //
 // 启用隔离时,axoncode 自己的写文件工具(Write/Edit)经 confineToWorkspace 强制只写 workspace 内
 // (落盘由 Go 亲手做,任何平台都生效)。
@@ -25,7 +22,7 @@ type SandboxMode string
 
 const (
 	SandboxOff    SandboxMode = "off"    // 完全关闭:命令不套隔离/不查黑名单,Write/Edit 也不限 workspace
-	SandboxNative SandboxMode = "native" // 默认:OS 隔离(Seatbelt/bwrap),不可用平台退软黑名单
+	SandboxNative SandboxMode = "native" // 默认:原生隔离，仅未实现原生后端的平台使用软策略
 	SandboxDocker SandboxMode = "docker" // 容器隔离
 )
 
@@ -84,18 +81,31 @@ func SandboxCheck(command string) error {
 	case SandboxOff, SandboxDocker:
 		return nil // off:不设防;docker:容器即边界
 	default: // native
-		if nativeIsolationAvailable() {
-			return nil // OS 级隔离(Seatbelt/bwrap)即边界,不再套黑名单
+		launch, err := nativeBackend()
+		if err != nil {
+			return err
+		}
+		if launch != nil {
+			return nil // OS 级隔离即边界,不再套黑名单
 		}
 		return nativePolicyCheck(command) // 无 OS 隔离的平台,退回软黑名单兜底
 	}
 }
 
 // NativeIsolationActive 报告 native 模式下是否启用了 OS 级隔离(供 UI 显示保护级别)。
-func NativeIsolationActive() bool { return nativeIsolationAvailable() }
+func NativeIsolationActive() bool {
+	launch, err := nativeBackend()
+	return err == nil && launch != nil
+}
+
+// NativeIsolationError distinguishes failed initialization from soft-policy platforms.
+func NativeIsolationError() error {
+	_, err := nativeBackend()
+	return err
+}
 
 // sandboxCmd 按当前沙箱模式构造可执行的 *exec.Cmd:
-// off→裸 shell(不隔离);native→OS 隔离(Seatbelt/bwrap,不可用则裸 shell);docker→容器内 exec。
+// off→裸 shell(不隔离);native→OS 隔离(初始化失败则拒绝启动);docker→容器内 exec。
 // 前台(command.go)与后台(bg.go)都用它。
 func sandboxCmd(command, cwd string) (*exec.Cmd, error) {
 	switch CurrentSandboxMode() {
@@ -104,7 +114,7 @@ func sandboxCmd(command, cwd string) (*exec.Cmd, error) {
 	case SandboxOff:
 		return plainShellCmd(command, cwd), nil
 	default: // native
-		return nativeShellCmd(command, cwd), nil
+		return nativeShellCmd(command, cwd, sbWorkspace.Load())
 	}
 }
 

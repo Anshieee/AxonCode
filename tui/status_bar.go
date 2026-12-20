@@ -276,6 +276,8 @@ func (m model) statusBarSecondaryRow(width int) string {
 	default:
 		if tools.NativeIsolationActive() {
 			sbSeg = dim("sandbox:native(OS)")
+		} else if tools.NativeIsolationError() != nil {
+			sbSeg = lipgloss.NewStyle().Foreground(warnColor).Render("sandbox:native(unavailable)")
 		} else {
 			sbSeg = dim("sandbox:native")
 		}

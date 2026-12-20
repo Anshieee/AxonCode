@@ -1,0 +1,71 @@
+package tools
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+)
+
+// Keep the configured directory identity even if a workspace alias is redirected.
+type workspaceConfig struct {
+	path string
+	info os.FileInfo
+	err  error
+}
+
+var sbWorkspace atomic.Pointer[workspaceConfig]
+
+func sandboxWorkspace() string {
+	if ws := sbWorkspace.Load(); ws != nil {
+		return ws.path
+	}
+	return ""
+}
+
+// SetSandboxWorkspace configures both the command sandbox and host file tools.
+func SetSandboxWorkspace(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		sbWorkspace.Store(nil)
+		return
+	}
+	sbWorkspace.Store(newWorkspaceConfig(dir))
+}
+
+func newWorkspaceConfig(dir string) *workspaceConfig {
+	ws := &workspaceConfig{}
+	ws.path, ws.err = filepath.Abs(dir)
+	if ws.err == nil {
+		// Stat through a handle so Windows captures the file ID immediately.
+		var root *os.Root
+		root, ws.err = os.OpenRoot(ws.path)
+		if ws.err == nil {
+			ws.info, ws.err = root.Stat(".")
+			root.Close()
+		}
+	}
+	return ws
+}
+
+// A redirected workspace must never become a grant for the next command.
+func (ws *workspaceConfig) nativeRoot() (string, error) {
+	if ws == nil {
+		return "", fmt.Errorf("原生沙箱 workspace 未初始化，拒绝执行")
+	}
+	if ws.err != nil {
+		return "", fmt.Errorf("原生沙箱工作区不可用: %w", ws.err)
+	}
+	path, err := physicalExistingPath(ws.path)
+	if err != nil {
+		return "", fmt.Errorf("原生沙箱工作区不可用: %w", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("原生沙箱工作区不可用: %w", err)
+	}
+	if !os.SameFile(ws.info, info) {
+		return "", fmt.Errorf("原生沙箱 workspace 已变更，拒绝执行")
+	}
+	return path, nil
+}

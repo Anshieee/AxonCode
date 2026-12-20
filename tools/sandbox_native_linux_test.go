@@ -4,7 +4,10 @@ package tools
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -44,50 +47,101 @@ func TestLandlockHandledFSMask(t *testing.T) {
 	}
 }
 
-// TestLandlockTrampolineConfinesWrites 端到端验证 issue #138 的修复:
-// 通过 Landlock 跳板跑命令,workspace 内可写、workspace 外被内核拒绝,且全程不 panic。
-// 仅在内核支持 Landlock 时跑;否则跳过(CI / 老内核 / 容器未开)。
 func TestLandlockTrampolineConfinesWrites(t *testing.T) {
-	if !landlockAvailable() {
-		t.Skip("内核无 Landlock 支持,跳过端到端测试")
+	if landlockABIVersion() < 1 {
+		t.Skip("Landlock unavailable")
 	}
+	testNativeWriteBoundary(t, landlockShellCmd)
+}
 
-	ws := t.TempDir() // workspace = 可写根(也作 cwd)
-
-	// "workspace 外"目录:放在 $HOME 根下(我们的策略里 ~ 只读、只有 ~/.cache 等子目录可写),
-	// 而非 /tmp(/tmp 是可写根,放那测不出禁闭)。
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Skipf("拿不到 HOME,跳过: %v", err)
+func TestLandlockWritableRoots(t *testing.T) {
+	roots := []string{"/workspace:a:b", "/tmp/引号\"=\\\n", "/tmp/\xff"}
+	got, err := decodeWritableRoots(encodeWritableRoots(roots))
+	if err != nil || !slices.Equal(got, roots) {
+		t.Fatalf("decoded %q: %v", got, err)
 	}
-	outside, err := os.MkdirTemp(home, ".axoncode-ll-test-")
-	if err != nil {
-		t.Skipf("无法在 HOME 下建测试目录,跳过: %v", err)
-	}
-	defer os.RemoveAll(outside)
-
-	run := func(command string) error {
-		c := landlockShellCmd(command, ws) // 直接走 Landlock 跳板,绕过 bwrap 优先级
-		if c == nil {
-			t.Fatal("landlockShellCmd 返回 nil")
+	for _, encoded := range []string{"", "not-base64", encodeWritableRoots([]string{"relative"}), encodeWritableRoots([]string{"/tmp", ""})} {
+		if _, err := decodeWritableRoots(encoded); err == nil {
+			t.Fatalf("accepted %q", encoded)
 		}
-		return c.Run()
 	}
+}
 
-	// 1) workspace 内写:应成功。
-	if err := run("echo hi > inside.txt"); err != nil {
-		t.Fatalf("workspace 内写应成功: %v", err)
+func TestLandlockInitializationStopsBeforeShell(t *testing.T) {
+	dir := t.TempDir()
+	for _, roots := range [][]string{nil, {dir, filepath.Join(dir, "missing")}} {
+		cmd, err := landlockShellCmd("echo ran > marker", dir, roots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState.ExitCode() != 126 || !strings.Contains(string(out), "Landlock 沙箱初始化失败") {
+			t.Fatalf("roots %q: %v: %s", roots, err, out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+			t.Fatalf("shell ran: %v", err)
+		}
 	}
-	if _, err := os.Stat(filepath.Join(ws, "inside.txt")); err != nil {
-		t.Fatalf("inside.txt 应已创建: %v", err)
-	}
+}
 
-	// 2) workspace 外写:应被 Landlock 拒绝(命令非零退出 + 文件不存在)。
-	escape := filepath.Join(outside, "escape.txt")
-	if err := run("echo hi > " + escape); err == nil {
-		t.Fatalf("workspace 外写应被拒,却成功了: %s", escape)
+func TestLandlockTrampolineReportsFirstInvalidInput(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct{ encoded, want string }{
+		{"not-base64", "可写目录编码无效"},
+		{encodeWritableRoots([]string{dir}), "无效的 shell 路径"},
+	} {
+		cmd, err := landlockShellCmd("echo ran > marker", dir, []string{dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Env = append(cmd.Env, sbxWritableEnv+"="+tc.encoded, sbxShellEnv+"=relative")
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 126 || !strings.Contains(string(out), tc.want) {
+			t.Fatalf("want exit 126 and %q, got %v: %s", tc.want, err, out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected marker: %v", err)
+		}
 	}
-	if _, err := os.Stat(escape); err == nil {
-		t.Fatalf("escape.txt 不该被创建 —— 越界写未被拦住")
+}
+
+func TestBwrapPolicy(t *testing.T) {
+	roots := []string{"/work:a", "/tmp/a\nb"}
+	args := bwrapArgs("/custom/bin/sh", "echo ok", "/elsewhere", roots)
+	i := slices.Index(args, "--bind")
+	want := []string{"--bind", roots[0], roots[0], "--bind", roots[1], roots[1], "--chdir", "/elsewhere", "/custom/bin/sh", "-c", "echo ok"}
+	if i < 0 || !slices.Equal(args[i:], want) {
+		t.Fatalf("unexpected arguments %q", args)
+	}
+}
+
+func TestBwrapWriteBoundary(t *testing.T) {
+	bin, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Skip(err)
+	}
+	shell, err := linuxShell()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := probeBwrap(bin, shell); err != nil {
+		t.Skipf("bwrap unavailable: %v", err)
+	}
+	testNativeWriteBoundary(t, func(command, cwd string, roots []string) (*exec.Cmd, error) {
+		return exec.Command(bin, bwrapArgs(shell, command, cwd, roots)...), nil
+	})
+}
+
+func TestBwrapProbeDiagnostic(t *testing.T) {
+	shell, err := linuxShell()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(bin, []byte("#!"+shell+"\necho namespace-unavailable >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeBwrap(bin, shell); err == nil || !strings.Contains(err.Error(), "namespace-unavailable") {
+		t.Fatal(err)
 	}
 }

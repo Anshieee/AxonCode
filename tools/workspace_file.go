@@ -5,45 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync/atomic"
 )
-
-// Keep the configured directory identity even if a workspace alias is redirected.
-type workspaceConfig struct {
-	path string
-	info os.FileInfo
-	err  error
-}
-
-var sbWorkspace atomic.Pointer[workspaceConfig]
-
-func sandboxWorkspace() string {
-	if ws := sbWorkspace.Load(); ws != nil {
-		return ws.path
-	}
-	return ""
-}
-
-// SetSandboxWorkspace configures both the command sandbox and host file tools.
-func SetSandboxWorkspace(dir string) {
-	if strings.TrimSpace(dir) == "" {
-		sbWorkspace.Store(nil)
-		return
-	}
-	ws := &workspaceConfig{}
-	ws.path, ws.err = filepath.Abs(dir)
-	if ws.err == nil {
-		// Stat through a handle so Windows captures the file ID immediately.
-		var root *os.Root
-		root, ws.err = os.OpenRoot(ws.path)
-		if ws.err == nil {
-			ws.info, ws.err = root.Stat(".")
-			root.Close()
-		}
-	}
-	sbWorkspace.Store(ws)
-}
 
 // abs is for version keys, locking and display only. All I/O uses name
 // relative to the same open root, including temporary files and cleanup.

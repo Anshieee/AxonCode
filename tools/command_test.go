@@ -10,6 +10,7 @@ import (
 )
 
 func TestRunCommandContextCancelsForegroundProcess(t *testing.T) {
+	useWorkspace(t, t.TempDir())
 	command := "sleep 30"
 	if runtime.GOOS == "windows" {
 		command = `powershell -NoProfile -Command "Start-Sleep -Seconds 30"`
@@ -30,6 +31,7 @@ func TestRunCommandContextCancelsForegroundProcess(t *testing.T) {
 // 不用真等 15s。每个 case 自己 setup/teardown,避免影响其他测试。
 func withShortAutoBgBudget(t *testing.T, d time.Duration) {
 	t.Helper()
+	useWorkspace(t, t.TempDir())
 	orig := autoBackgroundBudget
 	autoBackgroundBudget = d
 	t.Cleanup(func() { autoBackgroundBudget = orig })

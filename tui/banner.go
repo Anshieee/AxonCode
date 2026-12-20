@@ -253,6 +253,9 @@ func bannerSandboxText() (string, color.Color) {
 		if tools.NativeIsolationActive() {
 			return "sandbox:native(OS)", dimColor
 		}
+		if tools.NativeIsolationError() != nil {
+			return "sandbox:native(unavailable)", warnColor
+		}
 		return "sandbox:native", dimColor
 	}
 }

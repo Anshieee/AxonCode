@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,11 +19,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Linux native 隔离,三级择优:
+// Linux native 隔离,按可用能力选择:
 //   1. bubblewrap(bwrap):根只读 + 可写目录叠加 + PID/UTS/IPC namespace 隔进程。最强。
 //   2. Landlock(内核 ≥5.13):纯文件写禁闭(无进程隔离),按路径授权、不改文件标签。无需装任何东西。
-//   3. 都没有 → 退软黑名单(由 SandboxCheck 调 nativePolicyCheck)。
-// 网络始终开(否则 go mod / npm / git fetch 全断)。读不限,只禁"写到 workspace 外"。
+//   3. 均不可用时拒绝启动。
+// 网络始终开(否则 go mod / npm / git fetch 全断)。可写目录由 nativeWritableRoots 统一提供。
 //
 // Landlock 的限制一旦施加于某进程便不可逆,所以不能加在长驻的 axoncode 上,只能加在"将要执行命令的那个
 // 进程"里。做法是 re-exec 跳板:nativeShellCmd 让命令以「axoncode 自身 + 一组 env 标记」启动,启动后的
@@ -31,41 +32,42 @@ import (
 
 const (
 	sbxTrampolineEnv = "AXONCODE_SBX_LANDLOCK" // =1 标记本进程是 Landlock 跳板
-	sbxWritableEnv   = "AXONCODE_SBX_WRITABLE" // 可写根列表(PathListSeparator 分隔)
-	sbxCmdEnv        = "AXONCODE_SBX_CMD"      // 要执行的 shell 命令
-	sbxCwdEnv        = "AXONCODE_SBX_CWD"      // 工作目录
+	sbxWritableEnv   = "AXONCODE_SBX_WRITABLE" // NUL 分隔的路径字节经 base64 编码
+	sbxShellEnv      = "AXONCODE_SBX_SHELL"
+	sbxCmdEnv        = "AXONCODE_SBX_CMD" // 要执行的 shell 命令
 )
 
-var (
-	bwrapProbeOnce sync.Once
-	bwrapProbeOK   bool
-	llProbeOnce    sync.Once
-	llProbeOK      bool
-)
+var linuxShell = sync.OnceValues(func() (string, error) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		return "", fmt.Errorf("Linux 原生沙箱无法定位 sh: %w", err)
+	}
+	if !filepath.IsAbs(sh) {
+		return "", fmt.Errorf("Linux 原生沙箱需要 sh 的绝对路径: %q", sh)
+	}
+	return sh, nil
+})
 
-// bwrapAvailable 实跑一个极简 bwrap 沙箱确认真能用(很多发行版禁用非特权 userns,装了也运行时报错)。
-func bwrapAvailable() bool {
-	bwrapProbeOnce.Do(func() {
-		if _, err := exec.LookPath("bwrap"); err != nil {
-			return
+var nativeBackend = sync.OnceValues(func() (nativeLauncher, error) {
+	// 探测和执行使用同一可执行文件，不随命令的 cwd 或后续 PATH 变化。
+	shell, err := linuxShell()
+	if err != nil {
+		return nil, err
+	}
+	bin, err := exec.LookPath("bwrap")
+	if err == nil {
+		err = probeBwrap(bin, shell)
+		if err == nil {
+			return func(command, cwd string, roots []string) (*exec.Cmd, error) {
+				return exec.Command(bin, bwrapArgs(shell, command, cwd, roots)...), nil
+			}, nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		err := exec.CommandContext(ctx, "bwrap",
-			"--ro-bind", "/", "/", "--proc", "/proc", "--unshare-pid",
-			"sh", "-c", ":").Run()
-		bwrapProbeOK = err == nil
-	})
-	return bwrapProbeOK
-}
-
-// landlockAvailable 仅查询内核 Landlock ABI 版本(纯探测,不施加任何限制)。≥1 即支持。
-func landlockAvailable() bool {
-	llProbeOnce.Do(func() {
-		llProbeOK = landlockABIVersion() >= 1
-	})
-	return llProbeOK
-}
+	}
+	if landlockABIVersion() >= 1 {
+		return landlockShellCmd, nil
+	}
+	return nil, fmt.Errorf("Linux 原生沙箱初始化失败，拒绝执行: bwrap: %v; Landlock 不可用", err)
+})
 
 // landlockABIVersion 用裸 syscall 查询内核 Landlock ABI 版本,返回 0 表示不支持
 // (内核 <5.13 / 未编进 / 未在 cmdline 启用)。landlock_create_ruleset 在 attr=NULL、size=0、
@@ -79,27 +81,20 @@ func landlockABIVersion() int {
 	return int(r)
 }
 
-// nativeIsolationAvailable 报告本机能否做 native OS 隔离(bwrap 或 Landlock 任一)。
-// 都没有 → false,SandboxCheck 退软黑名单。探测各缓存一次。
-func nativeIsolationAvailable() bool {
-	return bwrapAvailable() || landlockAvailable()
+func probeBwrap(bin, shell string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, bwrapArgs(shell, ":", "", nil)...).CombinedOutput()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
-// nativeShellCmd 按优先级构造隔离命令:bwrap > Landlock > 裸 shell。
-func nativeShellCmd(command, cwd string) *exec.Cmd {
-	if bwrapAvailable() {
-		return bwrapShellCmd(command, cwd)
-	}
-	if landlockAvailable() {
-		if c := landlockShellCmd(command, cwd); c != nil {
-			return c
-		}
-	}
-	return plainShellCmd(command, cwd)
-}
-
-// bwrapShellCmd 构造在 bwrap 沙箱里跑命令的 *exec.Cmd。
-func bwrapShellCmd(command, cwd string) *exec.Cmd {
+func bwrapArgs(shell, command, cwd string, roots []string) []string {
 	args := []string{
 		"--ro-bind", "/", "/", // 整个根只读
 		"--dev", "/dev", // 干净的 /dev
@@ -107,77 +102,84 @@ func bwrapShellCmd(command, cwd string) *exec.Cmd {
 		"--unshare-pid", "--unshare-uts", "--unshare-ipc", // 进程隔离
 		"--die-with-parent", // axoncode 退出则沙箱进程一起死
 	}
-	// 可写目录:在只读根之上叠加可写绑定。用 --bind-try 而非 --bind:候选含 macOS 专属路径
-	// (/private/tmp、~/Library/Caches),Linux 上不存在,普通 --bind 绑不存在的 source 会致命报错。
-	for _, p := range nativeWritableRoots(cwd) {
-		args = append(args, "--bind-try", p, p)
+	// 候选根已过滤。若在启动前消失，绑定失败应中止启动。
+	for _, p := range roots {
+		args = append(args, "--bind", p, p)
 	}
 	if cwd != "" {
 		args = append(args, "--chdir", cwd)
 	}
-	args = append(args, "sh", "-c", command)
-	return exec.Command("bwrap", args...)
+	return append(args, shell, "-c", command)
 }
 
-// landlockShellCmd 以 axoncode 自身作 re-exec 跳板,带 env 标记启动;跳板进程负责施加 Landlock 再 exec 真命令。
-func landlockShellCmd(command, cwd string) *exec.Cmd {
+// Unix 文件名允许冒号、换行和非 UTF-8 字节，只有 NUL 不可能出现在路径中。
+func encodeWritableRoots(roots []string) string {
+	return base64.StdEncoding.EncodeToString([]byte(strings.Join(roots, "\x00")))
+}
+
+func decodeWritableRoots(encoded string) ([]string, error) {
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("可写目录编码无效: %w", err)
+	}
+	roots := strings.Split(string(data), "\x00")
+	for _, root := range roots {
+		if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+			return nil, fmt.Errorf("无效的可写目录 %q", root)
+		}
+	}
+	return roots, nil
+}
+
+func landlockShellCmd(command, cwd string, roots []string) (*exec.Cmd, error) {
+	shell, err := linuxShell()
+	if err != nil {
+		return nil, err
+	}
 	exe, err := os.Executable()
 	if err != nil {
-		return nil // 拿不到自身路径就放弃 Landlock,退裸 shell
+		return nil, fmt.Errorf("Landlock 跳板定位失败: %w", err)
 	}
 	c := exec.Command(exe)
-	c.Env = append(os.Environ(),
+	c.Dir = cwd
+	c.Env = append(c.Environ(),
 		sbxTrampolineEnv+"=1",
-		sbxWritableEnv+"="+strings.Join(nativeWritableRoots(cwd), string(os.PathListSeparator)),
+		sbxShellEnv+"="+shell,
+		sbxWritableEnv+"="+encodeWritableRoots(roots),
 		sbxCmdEnv+"="+command,
-		sbxCwdEnv+"="+cwd,
 	)
-	return c
+	return c, nil
 }
 
-// RunSandboxTrampolineIfRequested 必须在 main() 最早处调用。
-// 若本进程带 Landlock 跳板标记:施加"读全局 / 只写可写根"的 Landlock 写禁闭,然后 exec sh -c <命令>,
-// 永不返回。否则立即返回,axoncode 正常启动。
+// RunSandboxTrampolineIfRequested 在 main 最早处运行。限制失败时绝不进入用户 shell。
 func RunSandboxTrampolineIfRequested() {
 	if os.Getenv(sbxTrampolineEnv) != "1" {
 		return
 	}
-	cwd := os.Getenv(sbxCwdEnv)
-	command := os.Getenv(sbxCmdEnv)
-	var roots []string
-	if w := os.Getenv(sbxWritableEnv); w != "" {
-		roots = filepath.SplitList(w)
+	shell := os.Getenv(sbxShellEnv)
+	roots, err := decodeWritableRoots(os.Getenv(sbxWritableEnv))
+	if err == nil && !filepath.IsAbs(shell) {
+		err = fmt.Errorf("无效的 shell 路径 %q", shell)
 	}
-	if cwd != "" {
-		_ = os.Chdir(cwd)
+	if err == nil {
+		// no_new_privs 与 Landlock 域是线程属性。限制和 exec 必须使用同一个
+		// OS 线程，失败直接退出，绝不把受限线程交还给 Go 调度器。
+		runtime.LockOSThread()
+		err = applyLandlockRestrict(roots)
 	}
-
-	// 关键:把"prctl(NO_NEW_PRIVS) → landlock_restrict_self → execve"钉在同一 OS 线程上。
-	// Landlock 域与 no_new_privs 都是线程属性、随 execve 继承;execve 会终止其余线程并以本线程映像
-	// 替换整个进程,故只需限制本线程即可约束到真正的命令及其后代 —— 无需 go-landlock 的全线程同步,
-	// 从而彻底避开 cgo/iscgo 下 runtime 拒绝 doAllThreadsSyscall 的 panic(issue #138)。不解锁(execve 永不返回)。
-	runtime.LockOSThread()
-
-	// BestEffort:Landlock 不可用 / 施加失败一律吞掉,绝不因此拒跑命令(最坏退化为不隔离)。
-	_ = applyLandlockRestrict(roots)
-
-	// 清掉跳板自用的 env,避免泄漏给子命令(否则子命令里再起 axoncode 会被误判为跳板)。
-	env := make([]string, 0, len(os.Environ()))
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, sbxTrampolineEnv+"=") || strings.HasPrefix(kv, sbxWritableEnv+"=") ||
-			strings.HasPrefix(kv, sbxCmdEnv+"=") || strings.HasPrefix(kv, sbxCwdEnv+"=") {
-			continue
-		}
-		env = append(env, kv)
-	}
-
-	sh, err := exec.LookPath("sh")
 	if err != nil {
-		sh = "/bin/sh"
+		fmt.Fprintln(os.Stderr, "Landlock 沙箱初始化失败，拒绝执行:", err)
+		os.Exit(126)
 	}
-	// exec 替换当前进程映像;Landlock 域随 execve 保留 → 真正约束 sh 及其后代。
-	_ = syscall.Exec(sh, []string{"sh", "-c", command}, env)
-	os.Exit(127) // 只有 exec 失败才会走到这
+	command := os.Getenv(sbxCmdEnv)
+	os.Unsetenv(sbxTrampolineEnv)
+	os.Unsetenv(sbxWritableEnv)
+	os.Unsetenv(sbxCmdEnv)
+	os.Unsetenv(sbxShellEnv)
+	if err := syscall.Exec(shell, []string{"sh", "-c", command}, os.Environ()); err != nil {
+		fmt.Fprintln(os.Stderr, "Landlock 沙箱启动 shell 失败:", err)
+		os.Exit(127)
+	}
 }
 
 // === Landlock 裸 syscall 施加 ===
@@ -224,7 +226,7 @@ func landlockHandledFS(abi int) uint64 {
 }
 
 // applyLandlockRestrict 在当前 OS 线程施加 Landlock 文件写禁闭:读 / 执行整个根可,只写 writable 根。
-// 必须在 runtime.LockOSThread() 之后、execve 之前调用。任何一步失败都返回 error(调用方按 BestEffort 吞掉)。
+// 必须在 runtime.LockOSThread() 之后、execve 之前调用。任何一步失败均中止启动。
 func applyLandlockRestrict(writable []string) error {
 	abi := landlockABIVersion()
 	if abi < 1 {
@@ -244,12 +246,10 @@ func applyLandlockRestrict(writable []string) error {
 	if err := landlockAddPathRule(int(fd), "/", landlockFSReadExec); err != nil {
 		return err
 	}
-	// 可写根:授全部已接管的位(含写)。打不开的目录(不存在等)跳过 —— 等价 IgnoreIfMissing。
 	for _, dir := range writable {
-		if dir == "" {
-			continue
+		if err := landlockAddPathRule(int(fd), dir, handled); err != nil {
+			return err
 		}
-		_ = landlockAddPathRule(int(fd), dir, handled)
 	}
 
 	// 非 root 下 landlock_restrict_self 要求先置 no_new_privs;单线程 prctl 即可(不经 libpsx)。
@@ -265,7 +265,7 @@ func applyLandlockRestrict(writable []string) error {
 // landlockAddPathRule 给 ruleset 加一条 path_beneath 规则:dir 子树允许 access 指定的访问位。
 // 用 O_PATH 打开目录(轻量、不需读权限),fd 仅供本次 add_rule 引用。
 func landlockAddPathRule(rulesetFd int, dir string, access uint64) error {
-	dirFd, err := unix.Open(dir, unix.O_PATH|unix.O_CLOEXEC, 0)
+	dirFd, err := unix.Open(dir, unix.O_PATH|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return fmt.Errorf("open %q: %v", dir, err)
 	}

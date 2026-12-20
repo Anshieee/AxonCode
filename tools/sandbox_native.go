@@ -2,6 +2,7 @@ package tools
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 )
 
@@ -12,16 +13,34 @@ import (
 //   - Linux: bubblewrap(bwrap)优先,无 bwrap 时退 Landlock(内核 ≥5.13)——见 sandbox_native_linux.go
 //   - 其它(Windows 等):无 OS 隔离,退回软黑名单——见 sandbox_native_other.go
 //
-// 网络保持开(否则 go mod / npm / git fetch 全断)。读基本不限,只禁"写到 workspace 外"。
-// 各平台的 nativeShellCmd / nativeIsolationAvailable 由对应 build-tag 文件实现。
+// 网络保持开(否则 go mod / npm / git fetch 全断)。可写目录由 nativeWritableRoots 统一提供。
 
-// nativeWritableRoots 返回 native OS 隔离下"允许写"的目录:
-// workspace + cwd + 临时目录 + 常见工具链缓存。其余 host 路径一律只读。
-//
-// 关键:全部 realpath 解析(跟符号链接)。macOS 的 /tmp→/private/tmp、Seatbelt 按真实路径匹配;
-// 不解析就会漏放行 → 正常命令(如 go build 写 $TMPDIR)被误杀。缓存目录也尽量从环境变量取(最准)。
-func nativeWritableRoots(cwd string) []string {
-	cand := []string{sandboxWorkspace(), cwd}
+// 平台探测只有在系统本身没有原生后端时才返回 (nil, nil)。
+// Linux/macOS 探测或初始化失败必须中止，不能改用不受限的 shell。
+type nativeLauncher func(command, cwd string, writable []string) (*exec.Cmd, error)
+
+func nativeShellCmd(command, cwd string, ws *workspaceConfig) (*exec.Cmd, error) {
+	launch, err := nativeBackend()
+	if err != nil {
+		return nil, err
+	}
+	if launch == nil {
+		return plainShellCmd(command, cwd), nil
+	}
+	roots, err := nativeWritableRoots(ws)
+	if err != nil {
+		return nil, err
+	}
+	return launch(command, cwd, roots)
+}
+
+// cwd 只用于启动进程。授权来自配置的工作区和宿主的临时、缓存目录。
+func nativeWritableRoots(ws *workspaceConfig) ([]string, error) {
+	workspace, err := ws.nativeRoot()
+	if err != nil {
+		return nil, err
+	}
+	var cand []string
 
 	// 临时目录(go/cc 等大量用)
 	cand = append(cand, os.TempDir(), "/tmp", "/private/tmp", "/var/tmp")
@@ -47,30 +66,22 @@ func nativeWritableRoots(cwd string) []string {
 		}
 	}
 
-	// realpath 解析 + 去空 + 去重
-	seen := map[string]bool{}
-	out := make([]string, 0, len(cand))
+	// 可选目录须已存在，不为不存在或相对于当前目录的路径预授权。
+	seen := map[string]bool{workspace: true}
+	out := []string{workspace}
 	for _, p := range cand {
-		rp := realpathOrAbs(p)
-		if rp == "" || seen[rp] {
+		if !filepath.IsAbs(p) {
+			continue
+		}
+		rp, err := filepath.EvalSymlinks(p)
+		if err != nil || seen[rp] {
+			continue
+		}
+		if info, err := os.Stat(rp); err != nil || !info.IsDir() {
 			continue
 		}
 		seen[rp] = true
 		out = append(out, rp)
 	}
-	return out
-}
-
-// realpathOrAbs 解析符号链接得到真实路径;路径不存在则退回 Abs+Clean(放行一个不存在的目录无害)。
-func realpathOrAbs(p string) string {
-	if p == "" {
-		return ""
-	}
-	if abs, err := filepath.Abs(p); err == nil {
-		p = abs
-	}
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
-	}
-	return filepath.Clean(p)
+	return out, nil
 }
