@@ -110,6 +110,8 @@ func TestUpdateFailureRecovery(t *testing.T) {
 		{"newline", "top\r\nlast", "last\n", "换行差异", false},
 		{"cr", "top\na\rb", "a\nb", "换行差异", false},
 		{"overlap", "aaa", "aa", "多处", false},
+		{"repeated-lines", "prefix foo suffix\r\nfoo\r\nfoo\r\n", "  foo", "2 处", false},
+		{"repeated-lines-all", "prefix foo suffix\nfoo\nfoo", "  foo", "2 处", true},
 		{"escaped", "one\nx\ny\nx\ny", "x\\ny", "多处", false},
 		{"similar", "if a:\n    run()\nif b:\n\trun()\n", "  run()  ", "多处", false},
 		{"tolerant-all", "if a:\n    run()\nif b:\n\trun()\n", "  run()  ", "多处", true},
@@ -137,6 +139,12 @@ func TestUpdateResolvedRanges(t *testing.T) {
 		all                        bool
 		line                       int
 	}{
+		// #28: 容差命中的整行也可能是前文的子串，写入和行号必须沿用整行区间。
+		{"prefix foo suffix\nfoo\n", "  foo", "BAR", "prefix foo suffix\nBAR\n", false, 2},
+		{"前文 foo suffix\r\nfoo\r\n", "  foo\r\n", "BAR\r\n", "前文 foo suffix\r\nBAR\r\n", false, 2},
+		{"prefix foo suffix\r\nfoo", "  foo", "BAR", "prefix foo suffix\r\nBAR", false, 2},
+		{"prefix foo suffix\nfoo\n", "foo", "BAR", "prefix BAR suffix\nBAR\n", true, 1},
+		{"prefix  foo suffix\nfoo\n", "  foo", "BAR", "prefixBAR suffix\nfoo\n", false, 1},
 		{"prefix target suffix\ntarget\n", "target   ", "done", "prefix target suffix\ndone\n", false, 2},
 		{"a\r\nb\nc\r\nd\n", "b\nc", "B\nC", "a\r\nB\r\nC\r\nd\n", false, 2},
 		{"a\n\tb\nc\n", "    b\n", "B\n", "a\nB\nc\n", false, 2},
@@ -152,6 +160,9 @@ func TestUpdateResolvedRanges(t *testing.T) {
 			t.Fatal(tc, preview, r)
 		}
 		checkBatchFile(t, path, tc.want)
+		if line, ok := RecordedEditLine(path, tc.old); !ok || line != tc.line {
+			t.Fatalf("old_string=%q: RecordedEditLine = (%d, %v), want (%d, true)", tc.old, line, ok, tc.line)
+		}
 	}
 }
 
