@@ -3,9 +3,13 @@ package tools
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -45,56 +49,108 @@ func versions(ctx context.Context) *FileVersions {
 	return &standalone
 }
 
-func (v *FileVersions) record(path, target string, info os.FileInfo, data []byte) {
+// Keep keys separate from the original spelling used for filesystem calls.
+func versionKey(path string) string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+func fingerprint(info os.FileInfo, data []byte) fileVersion {
+	return fileVersion{info, sha256.Sum256(data)}
+}
+
+func (v *FileVersions) record(path, target string, version fileVersion) {
 	abs, _ := filepath.Abs(path)
-	version := fileVersion{info, sha256.Sum256(data)}
+	logical, physical := aliasKey(abs), versionKey(target)
+
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.files == nil {
 		v.files = make(map[string]fileVersion)
 		v.aliases = make(map[string]string)
 	}
-	v.files[target] = version
-	v.aliases[abs] = target
+	v.files[physical] = version
+	v.aliases[logical] = physical
 }
 
 func sameFileVersion(a, b os.FileInfo) bool {
-	return a != nil && b != nil && os.SameFile(a, b) && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime())
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime())
 }
 
+var errFileConflict = errors.New("文件版本冲突")
+
 func conflict(path string) error {
-	return fmt.Errorf("文件版本冲突 (%s)，未写入。请重新 Read，核对最新内容后再提交", path)
+	return fmt.Errorf("%w (%s)，未写入。请重新 Read，核对最新内容后再提交", errFileConflict, path)
 }
 
 // A successful explicit preview may replace an old baseline. Rendering the UI
 // or starting a review must never silently rebase an outstanding edit.
-func (v *FileVersions) snapshot(path, target string, overwrite bool) (os.FileInfo, []byte, error) {
+func (v *FileVersions) snapshot(path, target string, overwrite bool) (fileVersion, []byte, error) {
 	// On Windows an open read handle can prevent another agent's rename.
 	defer lockUpdate(target)()
 	abs, _ := filepath.Abs(path)
+	logical, physical := aliasKey(abs), versionKey(target)
 	v.mu.Lock()
-	prior, known := v.files[target]
-	previous := v.aliases[abs]
+	prior, known := v.files[physical]
+	previous := v.aliases[logical]
 	v.mu.Unlock()
-	if previous != "" && previous != target {
-		return nil, nil, conflict(path)
+	if previous != "" && previous != physical {
+		return fileVersion{}, nil, conflict(path)
 	}
 	if overwrite && (!known || prior.info == nil) {
 		// A blind Write is create-only. Do not load an unbounded existing file just to reject it.
 		if _, err := os.Lstat(target); os.IsNotExist(err) {
-			return nil, nil, nil
+			return fileVersion{}, nil, nil
 		} else if err != nil {
-			return nil, nil, err
+			return fileVersion{}, nil, err
 		}
-		return nil, nil, fmt.Errorf("%w；覆盖已有文件前必须先读取", conflict(path))
+		return fileVersion{}, nil, fmt.Errorf("%w；覆盖已有文件前必须先读取", conflict(path))
 	}
-	info, data, err := batchSnapshot(target)
-	if known && (err != nil || !sameFileVersion(prior.info, info) ||
-		prior.digest != sha256.Sum256(data)) {
-		return nil, nil, conflict(path)
+	f, info, err := openSnapshot(target)
+	if err != nil {
+		if known && os.IsNotExist(err) {
+			return fileVersion{}, nil, conflict(path)
+		}
+		return fileVersion{}, nil, err
 	}
+	defer f.Close()
+	if known && !sameFileVersion(prior.info, info) {
+		return fileVersion{}, nil, conflict(path)
+	}
+	if overwrite {
+		return prior, nil, prior.verify(f)
+	}
+	limit := int64(-1)
+	if known {
+		limit = prior.info.Size()
+	}
+	data, err := readSnapshot(f, info, limit)
+	if errors.Is(err, errSnapshotTooLarge) {
+		return fileVersion{}, nil, conflict(path)
+	}
+	if err != nil {
+		return fileVersion{}, nil, err
+	}
+	version := fingerprint(info, data)
+	if known && prior.digest != version.digest {
+		return fileVersion{}, nil, conflict(path)
+	}
+	return version, data, nil
+}
 
-	return info, data, err
+// The file can grow even after f.Stat. Read at most one extra byte.
+func (version fileVersion) verify(f *os.File) error {
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, version.info.Size()+1))
+	if err != nil {
+		return err
+	}
+	if n != version.info.Size() || version.digest != [sha256.Size]byte(h.Sum(nil)) {
+		return conflict(f.Name())
+	}
+	return nil
 }
 
 // PinFileReview runs before sending the approval request, including when
@@ -105,16 +161,16 @@ func PinFileReview(ctx context.Context, path string, overwrite bool) (context.Co
 		return ctx, err
 	}
 	v := versions(ctx)
-	info, data, err := v.snapshot(path, target, overwrite)
+	version, _, err := v.snapshot(path, target, overwrite)
 	if err != nil {
 		return ctx, err
 	}
 	review := &FileVersions{reviewOwner: v}
-	review.record(path, target, info, data)
+	review.record(path, target, version)
 	return WithFileVersions(ctx, review), nil
 }
 
-func (v *FileVersions) commit(path, target string, info os.FileInfo, original []byte, updated string) error {
+func (v *FileVersions) commit(path, target string, original fileVersion, updated string) error {
 	defer lockUpdate(target)()
 	current, err := confineToWorkspace(path)
 	if err != nil {
@@ -124,7 +180,7 @@ func (v *FileVersions) commit(path, target string, info os.FileInfo, original []
 		return conflict(path)
 	}
 	var written os.FileInfo
-	if info == nil {
+	if original.info == nil {
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 			return err
 		}
@@ -147,7 +203,7 @@ func (v *FileVersions) commit(path, target string, info os.FileInfo, original []
 			return closeErr
 		}
 	} else {
-		written, err = replaceFile(target, info, original, updated)
+		written, err = replaceFile(target, original, updated)
 		if err != nil {
 			if os.IsNotExist(err) {
 				return conflict(path)
@@ -159,7 +215,7 @@ func (v *FileVersions) commit(path, target string, info os.FileInfo, original []
 	if v.reviewOwner != nil {
 		v = v.reviewOwner
 	}
-	v.record(path, target, written, []byte(updated))
+	v.record(path, target, fingerprint(written, []byte(updated)))
 	CodeGraphInvalidate()
 	return nil
 }

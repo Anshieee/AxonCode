@@ -40,7 +40,7 @@ func previewEditFile(v *FileVersions, path, old string, all bool) (EditTarget, b
 	lf, _ := toLF(string(data))
 	match := resolveEditTarget(lf, old, all)
 	if v != nil && match.Line > 0 {
-		v.record(path, abs, info, data)
+		v.record(path, abs, fingerprint(info, data))
 	}
 	return match, true
 }

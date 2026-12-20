@@ -67,11 +67,11 @@ func (v *FileVersions) WriteFile(args map[string]any) ToolResult {
 	if err != nil {
 		return ToolResult{Output: err.Error(), Success: false}
 	}
-	info, data, err := v.snapshot(path, absPath, true)
+	version, _, err := v.snapshot(path, absPath, true)
 	if err != nil {
 		return ToolResult{Output: err.Error()}
 	}
-	if err := v.commit(path, absPath, info, data, content); err != nil {
+	if err := v.commit(path, absPath, version, content); err != nil {
 		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err)}
 	}
 	return ToolResult{

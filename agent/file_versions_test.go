@@ -3,9 +3,11 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"axoncode/tools"
@@ -80,5 +82,50 @@ func TestFileVersionsAgentIsolation(t *testing.T) {
 	}
 	if r := executeToolWithDiagnostics(a, write, AgentMode_Auto, nil, diagnose); r.Success || calls != 1 || !strings.Contains(r.Output, "冲突") {
 		t.Fatal(r, calls)
+	}
+}
+
+func TestFileVersionsRejectedReview(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "example")
+	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := fmt.Sprintf(`{"path":%q,"old_string":"old","new_string":"new"}`, path)
+	var calls atomic.Int32
+	url := sseServer(t, func(w http.ResponseWriter, flush func(), _ <-chan struct{}) {
+		if calls.Add(1) == 1 {
+			fmt.Fprintf(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"Update","arguments":%q}}]}}]}`+"\n\n", args)
+			fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+		} else {
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}`+"\n\n")
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flush()
+	})
+	ctx := tools.WithFileVersions(t.Context(), new(tools.FileVersions))
+	cfg := ModelConfig{Flash: ModelEntry{Model: "mock", BaseURL: url}}
+	rejected := false
+	for ev := range StartStream(ctx, cfg, []ChatMessage{{Role: "user", Content: "edit"}}, AgentMode_Review, filepath.Dir(path), "", "", "flash", WorkingModeDefault) {
+		switch msg := ev.(type) {
+		case ToolCallStartMsg:
+			if msg.ReviewCh == nil {
+				t.Fatal("missing review")
+			}
+			msg.ReviewCh <- false
+			rejected = true
+		case StreamErrMsg:
+			t.Fatal(msg.Err)
+		}
+	}
+	if !rejected {
+		t.Fatal("no approval requested")
+	}
+	// A rejected Update must not grant permission to overwrite an unread file.
+	r := tools.Find("Write").ExecuteContext(ctx, map[string]any{"path": path, "content": "blind"})
+	if r.Success || !strings.Contains(r.Output, "冲突") {
+		t.Fatal(r)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
+		t.Fatal(string(data), err)
 	}
 }

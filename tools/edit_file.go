@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -69,9 +70,12 @@ func (v *FileVersions) EditFile(args map[string]any) ToolResult {
 	if err != nil {
 		return ToolResult{Output: err.Error(), Success: false}
 	}
-	info, data, err := v.snapshot(path, absPath, false)
+	version, data, err := v.snapshot(path, absPath, false)
 	if err != nil {
-		return ToolResult{Output: fmt.Sprintf("读取失败: %v", err), Success: false}
+		if errors.Is(err, errFileConflict) {
+			return ToolResult{Output: err.Error()}
+		}
+		return ToolResult{Output: fmt.Sprintf("读取失败: %v", err)}
 	}
 
 	content, crlf := toLF(string(data))
@@ -95,7 +99,7 @@ func (v *FileVersions) EditFile(args map[string]any) ToolResult {
 	if out == string(data) {
 		return ToolResult{Output: "错误: 替换后内容未变，请重新 Read 并检查 new_string"}
 	}
-	if err := v.commit(path, absPath, info, data, out); err != nil {
+	if err := v.commit(path, absPath, version, out); err != nil {
 		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err)}
 	}
 	editLineCache.Store(editLineKey(path, oldStr), match.Line)

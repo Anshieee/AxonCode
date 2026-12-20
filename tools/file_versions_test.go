@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +39,11 @@ func TestFileVersionsStaleRead(t *testing.T) {
 	single := map[string]any{"path": path, "old_string": "target", "new_string": "next"}
 	batch := map[string]any{"path": path, "edits": []any{batchPair("target", "next")}}
 	requireConflict(t, v.WriteFile(write))
-	requireConflict(t, v.EditFile(single))
+	result := v.EditFile(single)
+	requireConflict(t, result)
+	if strings.Contains(result.Output, "读取失败") {
+		t.Fatal(result.Output)
+	}
 	requireConflict(t, v.EditFile(batch))
 	checkBatchFile(t, path, "target\nnew")
 	if _, ok := RecordedEditLine(path, "target"); ok {
@@ -86,7 +91,7 @@ func TestFileVersionsCreationAndReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireConflict(t, v.WriteFile(args))
-	if err := v.commit(path, path, nil, nil, "mine"); err == nil {
+	if err := v.commit(path, path, fileVersion{}, "mine"); err == nil {
 		t.Fatal("exclusive creation overwrote a file")
 	}
 	checkBatchFile(t, path, "external")
@@ -172,5 +177,78 @@ func TestFileVersionsAliasRetarget(t *testing.T) {
 	}
 	batchDirectoryLink(t, filepath.Dir(second), alias)
 	requireConflict(t, v.EditFile(args))
+	upper := filepath.Join(filepath.Dir(alias), "LINK", "BATCH.TXT")
+	if _, err := os.Stat(upper); err == nil {
+		args["path"] = upper
+		requireConflict(t, v.EditFile(args))
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 	checkBatchFile(t, second, "abc")
+}
+
+func TestFileVersionsCreateThenOverwrite(t *testing.T) {
+	var v FileVersions
+	path := filepath.Join(t.TempDir(), "new")
+	args := map[string]any{"path": path}
+	if v.ReadFile(args).Success {
+		t.Fatal("expected missing")
+	}
+	for _, content := range []string{"first", "second"} {
+		args["content"] = content
+		if r := v.WriteFile(args); !r.Success {
+			t.Fatal(r)
+		}
+		checkBatchFile(t, path, content)
+	}
+}
+
+func TestFileVersionsReadLimit(t *testing.T) {
+	path := batchFixture(t, "abc")
+	info, data, err := limitedSnapshot(path, 3)
+	if err != nil || string(data) != "abc" {
+		t.Fatal(string(data), err)
+	}
+	if _, _, err := limitedSnapshot(path, 2); !errors.Is(err, errSnapshotTooLarge) {
+		t.Fatal(err)
+	}
+	// The stream grew after f.Stat. Stop on the first byte past the limit.
+	r := strings.NewReader("abcde")
+	if _, err := readSnapshot(r, info, 3); !errors.Is(err, errSnapshotTooLarge) || r.Len() != 1 {
+		t.Fatal(err, r.Len())
+	}
+	var v FileVersions
+	args := map[string]any{"path": path, "content": "new"}
+	if res := v.ReadFile(args); !res.Success {
+		t.Fatal(res)
+	}
+	if err := os.Truncate(path, 10*1024*1024+1); err != nil {
+		t.Fatal(err)
+	}
+	if res := v.ReadFile(args); res.Success || !strings.Contains(res.Output, "文件过大") {
+		t.Fatal(res)
+	}
+	requireConflict(t, v.WriteFile(args))
+}
+
+func TestFileVersionsOverwriteUsesDigest(t *testing.T) {
+	path := batchFixture(t, "abc")
+	var v FileVersions
+	if r := v.ReadFile(map[string]any{"path": path}); !r.Success {
+		t.Fatal(r)
+	}
+	version, data, err := v.snapshot(path, path, true)
+	if err != nil || data != nil {
+		t.Fatal("overwrite should not buffer the original", err)
+	}
+	if err := os.WriteFile(path, []byte("xyz"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, version.info.ModTime(), version.info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.commit(path, path, version, "bad"); !errors.Is(err, errFileConflict) {
+		t.Fatal(err)
+	}
+	checkBatchFile(t, path, "xyz")
 }
