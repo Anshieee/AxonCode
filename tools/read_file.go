@@ -14,6 +14,10 @@ import (
 //	offset (int, 可选)      起始行号（从 1 开始）
 //	limit  (int, 可选)      最多读取行数，默认 2000
 func ReadFile(args map[string]any) ToolResult {
+	return standalone.ReadFile(args)
+}
+
+func (v *FileVersions) ReadFile(args map[string]any) ToolResult {
 	path, _ := args["path"].(string)
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
@@ -23,8 +27,16 @@ func ReadFile(args map[string]any) ToolResult {
 		return ToolResult{Output: fmt.Sprintf("路径错误: %v", err), Success: false}
 	}
 
-	info, err := os.Stat(absPath)
+	target, err := physicalWritePath(absPath)
 	if err != nil {
+		return ToolResult{Output: err.Error()}
+	}
+	defer lockUpdate(target)()
+	info, err := os.Stat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			v.record(path, target, nil, nil)
+		}
 		return ToolResult{Output: fmt.Sprintf("文件不存在: %v", err), Success: false}
 	}
 	if info.IsDir() {
@@ -40,11 +52,12 @@ func ReadFile(args map[string]any) ToolResult {
 		return ToolResult{Output: "文件过大（>10MB）", Success: false}
 	}
 
-	data, err := os.ReadFile(absPath)
+	info, data, err := batchSnapshot(target)
 	if err != nil {
 		return ToolResult{Output: fmt.Sprintf("读取失败: %v", err), Success: false}
 	}
 
+	v.record(path, target, info, data)
 	offset := toInt(args["offset"], 1)
 	limit := toInt(args["limit"], 2000)
 	if offset < 1 {

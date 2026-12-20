@@ -2,8 +2,6 @@ package tools
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 )
 
@@ -51,6 +49,10 @@ func writeTooLargeMsg(n, limit int) string {
 //	path    (string) 文件路径
 //	content (string) 写入的内容
 func WriteFile(args map[string]any) ToolResult {
+	return standalone.WriteFile(args)
+}
+
+func (v *FileVersions) WriteFile(args map[string]any) ToolResult {
 	path, _ := args["path"].(string)
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
@@ -65,14 +67,13 @@ func WriteFile(args map[string]any) ToolResult {
 	if err != nil {
 		return ToolResult{Output: err.Error(), Success: false}
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-		return ToolResult{Output: fmt.Sprintf("创建父目录失败: %v", err), Success: false}
+	info, data, err := v.snapshot(path, absPath, true)
+	if err != nil {
+		return ToolResult{Output: err.Error()}
 	}
-	defer lockUpdate(absPath)()
-	if err := os.WriteFile(absPath, []byte(content), 0o644); err != nil {
-		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err), Success: false}
+	if err := v.commit(path, absPath, info, data, content); err != nil {
+		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err)}
 	}
-	CodeGraphInvalidate() // 文件变了,代码图谱缓存失效,下次查询重建
 	return ToolResult{
 		Output:  fmt.Sprintf("已写入 %s (%d bytes)", absPath, len(content)),
 		Success: true,

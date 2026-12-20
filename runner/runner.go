@@ -9,6 +9,7 @@ import (
 
 	"axoncode/agent"
 	"axoncode/session"
+	"axoncode/tools"
 	"axoncode/workflow"
 )
 
@@ -45,9 +46,12 @@ type Request struct {
 }
 
 type Runner struct {
-	opts   Options
-	mu     sync.Mutex
-	active *Turn
+	opts                    Options
+	mu                      sync.Mutex
+	active                  *Turn
+	versions                *tools.FileVersions
+	conversation, workspace string
+	manager                 *session.Manager
 }
 
 func New(opts Options) *Runner { return &Runner{opts: opts} }
@@ -127,6 +131,15 @@ func (r *Runner) start(ctx context.Context, req Request, produce func(context.Co
 	if r.active != nil {
 		return nil, ErrBusy
 	}
+	var conversation string
+	if req.Session != nil {
+		conversation = req.Session.CurrentConversation()
+	}
+	if r.versions == nil || r.manager != req.Session || r.conversation != conversation || r.workspace != req.Workspace {
+		r.versions = new(tools.FileVersions)
+		r.manager, r.conversation, r.workspace = req.Session, conversation, req.Workspace
+	}
+	ctx = tools.WithFileVersions(ctx, r.versions)
 	ctx, cancel := context.WithCancel(ctx)
 	t := &Turn{ctx: ctx, cancel: cancel, events: make(chan Event, 128)}
 	store := newTurnStore(req)

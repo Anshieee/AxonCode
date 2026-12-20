@@ -2,7 +2,6 @@ package tools
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"unicode/utf8"
 
@@ -20,20 +19,30 @@ type EditTarget struct {
 
 // PreviewEditFile 仅预览可访问的普通文件。定位失败也返回写入时的诊断。
 func PreviewEditFile(path, old string, all bool) (EditTarget, bool) {
+	return previewEditFile(&standalone, path, old, all)
+}
+
+// DisplayEditFile is for UI redraws, which must not advance any agent's version.
+func DisplayEditFile(path, old string, all bool) (EditTarget, bool) {
+	return previewEditFile(nil, path, old, all)
+}
+
+func previewEditFile(v *FileVersions, path, old string, all bool) (EditTarget, bool) {
 	abs, err := confineToWorkspace(path)
 	if err != nil {
 		return EditTarget{}, false
 	}
-	info, err := os.Stat(abs)
-	if err != nil || !info.Mode().IsRegular() {
-		return EditTarget{}, false
-	}
-	data, err := os.ReadFile(abs)
+	defer lockUpdate(abs)()
+	info, data, err := batchSnapshot(abs)
 	if err != nil {
 		return EditTarget{}, false
 	}
 	lf, _ := toLF(string(data))
-	return resolveEditTarget(lf, old, all), true
+	match := resolveEditTarget(lf, old, all)
+	if v != nil && match.Line > 0 {
+		v.record(path, abs, info, data)
+	}
+	return match, true
 }
 
 // LocateEditTargetLine 仅返回唯一命中的首行，歧义或未命中返回 0。

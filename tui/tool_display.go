@@ -119,7 +119,7 @@ func (p *toolPreview) update(argsJSON string) string {
 	if p.live || !cached {
 		startLine = 0
 		all, _ := args["replace_all"].(bool)
-		if match, ok := tools.PreviewEditFile(path, oldS, all); ok {
+		if match, ok := tools.DisplayEditFile(path, oldS, all); ok {
 			startLine = match.Line
 			header += "\n" + match.Message
 			if match.Line > 0 {

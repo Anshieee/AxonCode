@@ -108,6 +108,7 @@ func estimateConvoTokens(convo []ChatMessage) int {
 //   - 不向 TUI 发 TokenMsg / ToolCallStartMsg 等可见事件,子 agent 中间过程完全隐藏
 //   - 最终 assistant content 作为 Summary 返回;失败 → Err
 func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
+	ctx = tools.WithFileVersions(ctx, new(tools.FileVersions))
 	// 系统提示 = 与主 agent 共用的核心(身份+规则+workspace+skill)+ 子 agent 专属尾部。
 	// 共用核心逐字节一致 → 与主 agent / 同模型兄弟节点共享缓存前缀;同时子 agent 也拿到了
 	// 安全/模式规则和 skill 目录(LoadSkill 因此可用)。专属部分放尾部,只有它是 miss。

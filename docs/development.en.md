@@ -11,6 +11,15 @@
 | `config/`, `session/` | Model configuration and session persistence |
 | `mcp/`, `skill/`, `workflow/` | MCP, Skills, and JavaScript workflows |
 
+## File versions and write conflicts
+
+The main agent keeps versions in memory across turns in the same workspace and conversation. Each child agent has its own versions. Restarting or running a different conversation discards the previous versions.
+
+- Even a partial `Read` records the whole file’s identity, mode, modification time and SHA-256 digest. Successful batch previews and writes refresh the version. Review pins the version before requesting approval. Rejection leaves the agent’s records unchanged.
+- Without a version, `Write` can only create a new file. `Update` may match against the current contents. After a deletion, replacement or change, use `Read` again and merge external changes. For a batch edit, a fresh `dry_run` also lets you review the revised diff.
+- Commits to a physical path are serialized within the process. Creation uses exclusive open. Replacements are staged in the same directory and renamed after checking identity, metadata and all original bytes. Replacement fails if hard links or permissions cannot be preserved safely.
+- External processes can still change the file between verification and rename or replace a parent directory. The lock provides no cross-process atomic compare-and-swap guarantee.
+
 ## Build Tags
 
 The default build includes both terminal and Web interfaces. You can omit either:
