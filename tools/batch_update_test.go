@@ -15,7 +15,11 @@ func batchFixture(t *testing.T, source string) string {
 	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return path
+	target, err := physicalExistingPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target
 }
 func checkBatchFile(t *testing.T, path, want string) {
 	t.Helper()
@@ -132,7 +136,7 @@ func TestBatchUpdateConcurrentChange(t *testing.T) {
 	if err = os.WriteFile(path, []byte("new"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = commitBatch(path, info, []byte("old"), "bad"); err == nil {
+	if err = new(FileVersions).commit(path, path, fingerprint(info, []byte("old")), "bad"); err == nil {
 		t.Fatal("accepted stale snapshot")
 	}
 	checkBatchFile(t, path, "new")
@@ -147,7 +151,7 @@ func TestBatchUpdateCompetingCommits(t *testing.T) {
 	results := make(chan string, 2)
 	for _, next := range []string{"first", "second"} {
 		go func() {
-			if commitBatch(path, info, []byte("old"), next) != nil {
+			if new(FileVersions).commit(path, path, fingerprint(info, []byte("old")), next) != nil {
 				results <- ""
 				return
 			}
@@ -202,7 +206,7 @@ func TestBatchUpdateSameContentReplacement(t *testing.T) {
 	if err = os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}
-	if err = commitBatch(path, info, []byte("old"), "bad"); err == nil {
+	if err = new(FileVersions).commit(path, path, fingerprint(info, []byte("old")), "bad"); err == nil {
 		t.Fatal("accepted replaced file")
 	}
 	checkBatchFile(t, path, "old")

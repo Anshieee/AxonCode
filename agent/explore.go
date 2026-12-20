@@ -81,6 +81,7 @@ func thoroughnessGuidance(level string) string {
 //   - 以 AgentMode_Plan 调 executeTool,纵深防御:即便工具表被改坏混进写工具,plan 硬拦也挡住
 //   - 专用精简 system prompt:强调"只读、查透、尽量并行、只回结论、别贴原文"
 func runExplore(ctx context.Context, in exploreInput) (string, error) {
+	ctx = tools.WithFileVersions(ctx, new(tools.FileVersions))
 	sys := fmt.Sprintf(`你是 AxonCode 的「探索」子 agent:只读、一次性,职责是搜索/定位并回答上层 agent 交给你的探索任务。
 
 你能探索两类目标:

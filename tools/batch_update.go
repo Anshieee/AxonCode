@@ -1,7 +1,7 @@
 package tools
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"hash/maphash"
 	"io"
@@ -20,7 +20,7 @@ var updateLocks [256]sync.Mutex
 var updateSeed = maphash.MakeSeed()
 
 func lockUpdate(path string) func() {
-	mu := &updateLocks[byte(maphash.String(updateSeed, strings.ToLower(path)))]
+	mu := &updateLocks[byte(maphash.String(updateSeed, versionKey(path)))]
 	mu.Lock()
 	return mu.Unlock
 }
@@ -31,7 +31,7 @@ type batchMatch struct {
 	old                 string
 }
 
-func batchUpdate(path string, args map[string]any) ToolResult {
+func (v *FileVersions) batchUpdate(path string, args map[string]any) ToolResult {
 	for _, key := range []string{"old_string", "new_string", "replace_all"} {
 		if _, ok := args[key]; ok {
 			return ToolResult{Output: "错误: edits 不能与 " + key + " 混用"}
@@ -49,7 +49,16 @@ func batchUpdate(path string, args map[string]any) ToolResult {
 	if err != nil {
 		return ToolResult{Output: err.Error()}
 	}
-	info, data, err := batchSnapshot(target)
+	var version fileVersion
+	var data []byte
+	if preview {
+		defer lockUpdate(target)()
+		var info os.FileInfo
+		info, data, err = batchSnapshot(target)
+		version = fingerprint(info, data)
+	} else {
+		version, data, err = v.snapshot(path, target, false)
+	}
 	if err != nil {
 		return ToolResult{Output: err.Error()}
 	}
@@ -96,15 +105,16 @@ func batchUpdate(path string, args map[string]any) ToolResult {
 	}
 	report.WriteString(diff.String())
 	if preview {
+		v.record(path, target, version)
 		return ToolResult{Success: true, Output: "预览（未写入）\n" + report.String()}
 	}
 	if crlf {
 		updated = applyEditsCRLF(string(data), edits)
 	}
-	if err := commitBatch(target, info, data, updated); err != nil {
+	if err := v.commit(path, target, version, updated); err != nil {
 		return ToolResult{Output: fmt.Sprintf("整批写入失败，本批次未提交任何修改 (%s): %v", path, err)}
 	}
-	CodeGraphInvalidate()
+
 	for _, m := range matches {
 		editLineCache.Store(editLineKey(path, m.old), m.line)
 	}
@@ -113,21 +123,45 @@ func batchUpdate(path string, args map[string]any) ToolResult {
 
 // Windows 上 os.Stat 可能直到 SameFile 才按路径获取文件 ID。
 // 从同一个句柄获取身份和内容，确保两者属于同一份快照。
-func batchSnapshot(path string) (os.FileInfo, []byte, error) {
+func openSnapshot(path string) (*os.File, os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("错误: 只能批量编辑普通文件")
+		return nil, nil, fmt.Errorf("错误: 仅支持普通文件")
 	}
-	f, info, err := openBatchFile(path, os.O_RDONLY)
+	return openBatchFile(path, os.O_RDONLY)
+}
+
+func batchSnapshot(path string) (os.FileInfo, []byte, error) {
+	return limitedSnapshot(path, -1)
+}
+
+func limitedSnapshot(path string, limit int64) (os.FileInfo, []byte, error) {
+	f, info, err := openSnapshot(path)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(f)
+	data, err := readSnapshot(f, info, limit)
 	return info, data, err
+}
+
+var errSnapshotTooLarge = errors.New("文件过大")
+
+func readSnapshot(r io.Reader, info os.FileInfo, limit int64) ([]byte, error) {
+	if limit < 0 {
+		return io.ReadAll(r)
+	}
+	if info.Size() > limit {
+		return nil, errSnapshotTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errSnapshotTooLarge
+	}
+	return data, err
 }
 
 // Lstat 仅用于快速拒绝。打开后以实际句柄为准，防止检查期间文件被替换。
@@ -138,7 +172,7 @@ func openBatchFile(path string, flags int) (*os.File, os.FileInfo, error) {
 	}
 	info, err := f.Stat()
 	if err == nil && !info.Mode().IsRegular() {
-		err = fmt.Errorf("错误: 只能批量编辑普通文件")
+		err = fmt.Errorf("错误: 仅支持普通文件")
 	}
 	if err != nil {
 		f.Close()
@@ -184,21 +218,22 @@ func LocateBatchEditLine(content, old string) int {
 
 // 先在同目录完整写入，提交前重新核对文件身份、权限和原始字节。
 // 外部进程仍可能在最后检查与 rename 之间改变路径、内容、权限或其他元数据。
-func commitBatch(path string, info os.FileInfo, original []byte, updated string) error {
+func replaceFile(path string, original fileVersion, updated string) (os.FileInfo, error) {
+	info := original.info
 	if info.Mode().Perm()&0222 == 0 {
-		return os.ErrPermission
+		return nil, os.ErrPermission
 	}
 	// rename 会替换 inode。不能安全保留的属性应拒绝提交，尤其不能把
 	// 原文件的 setuid/setgid 权限直接赋给修改后的可执行内容。
 	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
-		return fmt.Errorf("文件含特殊权限位，无法安全替换")
+		return nil, fmt.Errorf("文件含特殊权限位，无法安全替换")
 	}
 	if err := checkBatchAttributes(info); err != nil {
-		return err
+		return nil, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".axon-update-*")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.Remove(tmp.Name())
 	closed := false
@@ -208,66 +243,64 @@ func commitBatch(path string, info os.FileInfo, original []byte, updated string)
 		}
 	}()
 	if _, err = tmp.WriteString(updated); err != nil {
-		return err
+		return nil, err
 	}
 	if err = tmp.Chmod(info.Mode().Perm()); err != nil {
-		return err
+		return nil, err
 	}
 
-	defer lockUpdate(path)()
 	current, err := os.Lstat(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !os.SameFile(info, current) || current.Mode() != info.Mode() {
-		return fmt.Errorf("文件或权限已变更，请重新读取")
+	if !sameFileVersion(info, current) {
+		return nil, conflict(path)
 	}
 	f, opened, err := openBatchFile(path, os.O_RDWR)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !os.SameFile(info, opened) {
+	if !sameFileVersion(info, opened) {
 		f.Close()
-		return fmt.Errorf("文件已替换，请重新读取")
+		return nil, conflict(path)
 	}
-	err = verifyBatch(f, info, original, tmp)
+	err = verifyBatch(f, original, tmp)
 	closeErr := f.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if closeErr != nil {
-		return closeErr
+		return nil, closeErr
 	}
 	// 关闭前确认即将重命名的路径仍指向刚才验证过的临时文件。
 	candidate, err := tmp.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	named, err := os.Lstat(tmp.Name())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !os.SameFile(candidate, named) {
-		return fmt.Errorf("临时文件已替换")
+		return nil, fmt.Errorf("临时文件已替换")
 	}
 	closed = true
 	if err := tmp.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	return os.Rename(tmp.Name(), path)
+	return candidate, os.Rename(tmp.Name(), path)
 }
 
-func verifyBatch(f *os.File, info os.FileInfo, original []byte, temp *os.File) error {
-	latest, err := io.ReadAll(f)
-	if err != nil {
+func verifyBatch(f *os.File, original fileVersion, temp *os.File) error {
+	if err := original.verify(f); err != nil {
 		return err
 	}
 	current, err := os.Lstat(f.Name())
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(info, current) || current.Mode() != info.Mode() || !bytes.Equal(latest, original) {
-		return fmt.Errorf("文件内容已变更，请重新读取")
+	if !sameFileVersion(original.info, current) {
+		return conflict(f.Name())
 	}
 	if err := checkBatchAttributes(current); err != nil {
 		return err

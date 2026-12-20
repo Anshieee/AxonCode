@@ -1,8 +1,8 @@
 package tools
 
 import (
+	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 
@@ -39,12 +39,16 @@ func RecordedEditLine(path, old string) (int, bool) {
 // 关键:始终靠【内容】定位、替换文件真实文本(不靠行号),所以不会错改无关行;命中必须唯一,
 // 否则报错要求补上下文。CRLF 文件先归一为 LF 处理、写回时保留未编辑区域的原始换行。
 func EditFile(args map[string]any) ToolResult {
+	return standalone.EditFile(args)
+}
+
+func (v *FileVersions) EditFile(args map[string]any) ToolResult {
 	path, _ := args["path"].(string)
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
 	}
 	if _, ok := args["edits"]; ok {
-		return batchUpdate(path, args)
+		return v.batchUpdate(path, args)
 	}
 	if _, ok := args["dry_run"]; ok {
 		return ToolResult{Output: "错误: dry_run 仅用于 edits"}
@@ -66,10 +70,12 @@ func EditFile(args map[string]any) ToolResult {
 	if err != nil {
 		return ToolResult{Output: err.Error(), Success: false}
 	}
-	defer lockUpdate(absPath)()
-	data, err := os.ReadFile(absPath)
+	version, data, err := v.snapshot(path, absPath, false)
 	if err != nil {
-		return ToolResult{Output: fmt.Sprintf("读取失败: %v", err), Success: false}
+		if errors.Is(err, errFileConflict) {
+			return ToolResult{Output: err.Error()}
+		}
+		return ToolResult{Output: fmt.Sprintf("读取失败: %v", err)}
 	}
 
 	content, crlf := toLF(string(data))
@@ -93,11 +99,11 @@ func EditFile(args map[string]any) ToolResult {
 	if out == string(data) {
 		return ToolResult{Output: "错误: 替换后内容未变，请重新 Read 并检查 new_string"}
 	}
-	if err := os.WriteFile(absPath, []byte(out), 0o644); err != nil {
+	if err := v.commit(path, absPath, version, out); err != nil {
 		return ToolResult{Output: fmt.Sprintf("写入失败: %v", err)}
 	}
 	editLineCache.Store(editLineKey(path, oldStr), match.Line)
-	CodeGraphInvalidate()
+
 	return ToolResult{
 		Output:  fmt.Sprintf("已替换 %d 处（%s） -> %s", len(match.edits), match.Message, absPath),
 		Success: true,

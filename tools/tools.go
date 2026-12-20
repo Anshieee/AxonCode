@@ -201,12 +201,13 @@ var Tools = []Tool{
 			},
 			Required: []string{"path"},
 		},
-		Executor: ReadFile,
-		ReadOnly: true,
+		Executor:       ReadFile,
+		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).ReadFile(args) },
+		ReadOnly:       true,
 	},
 	{
 		Name: "Write",
-		Description: "写入（覆盖）文本文件。父目录会自动创建。\n\n" +
+		Description: "写入（覆盖）文本文件。父目录会自动创建。覆盖已有文件须先 Read。遇到版本冲突请重新 Read 并合并外部改动。\n\n" +
 			"⚠️ 单次 content 上限 " + descWriteLimitToken + " 字节,超过直接拒绝(该上限随模型上下文窗口自适应)。" +
 			"预计会超就**别整份写**——先用 Write 写开头一部分,再用 Update 逐段追加余下内容。\n" +
 			"另外 content 会整体计入本次输出,一次写太多还可能撞上单次输出上限被截断;" +
@@ -219,13 +220,14 @@ var Tools = []Tool{
 			},
 			Required: []string{"path", "content"},
 		},
-		Executor: WriteFile,
-		ReadOnly: false,
+		Executor:       WriteFile,
+		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).WriteFile(args) },
+		ReadOnly:       false,
 	},
 	{
 		Name: "Update",
 		Description: "编辑已有文件:用 old_string 精确匹配要替换的内容,new_string 为替换后的内容。\n\n" +
-			"old_string 必须与文件内容逐字符一致(含缩进 Tab/空格、空行)。\n" +
+			"读取或预览后文件变化会拒绝写入，请重新 Read。old_string 必须与文件内容逐字符一致(含缩进 Tab/空格、空行)。\n" +
 			"从 Read 输出复制 old_string 时,只复制「│」之后的内容,不包含行号前缀。\n" +
 			"选取 3-5 行上下文确保唯一性。若 old_string 出现多次且只想替换一处,加更多上下文让其唯一;\n" +
 			"replace_all=true 可替换全部非重叠匹配。空白或缩进容差匹配必须唯一。失败时按提示的范围重新 Read，核对原文后再提交。\n" +
@@ -247,8 +249,9 @@ var Tools = []Tool{
 			},
 			Required: []string{"path"},
 		},
-		Executor: EditFile,
-		ReadOnly: false,
+		Executor:       EditFile,
+		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).EditFile(args) },
+		ReadOnly:       false,
 	},
 	{
 		Name:        "Glob",

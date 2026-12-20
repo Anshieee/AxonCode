@@ -602,6 +602,7 @@ func StartStream(
 	forceRole string, // 用户锁定的模型角色("flash"/"pro");空串或 "auto" 表示走语义路由
 	workingMode WorkingMode, // 工作模式:每轮把对应 skill 引导追加到最后一条 user 消息(renderWorkingMode)
 ) <-chan Event {
+	ctx = tools.EnsureFileVersions(ctx)
 	ch := make(chan Event, 128)
 	convo := slices.Clone(history)
 
@@ -888,8 +889,13 @@ func StartStream(
 				// review 模式:对 Write/Update/Bash 发起审核。
 				// Workflow(run) 无论何种模式都强制确认:它会执行模型生成的脚本(进而派子 agent)。
 				var reviewCh chan bool
+				toolCtx := ctx
+				var reviewErr error
 				if (mode == AgentMode_Review && isReviewable(tc.Function.Name)) || isWorkflowRun(tc) {
-					reviewCh = make(chan bool, 1)
+					toolCtx, reviewErr = prepareFileReview(ctx, tc, lastFile)
+					if reviewErr == nil {
+						reviewCh = make(chan bool, 1)
+					}
 				}
 				ch <- ToolCallStartMsg{Name: tc.Function.Name, Args: tc.Function.Arguments, ReviewCh: reviewCh}
 				if reviewCh != nil {
@@ -1119,11 +1125,14 @@ func StartStream(
 						}
 					}
 				default:
-					toolCtx := ctx
 					if tc.Function.Name == "CodeGraph" && ctx.Value(interactiveKey{}) == true {
 						toolCtx = tools.WithLSPInstallPrompt(ctx, installPrompt(ch))
 					}
-					result = executeTool(toolCtx, tc, mode, &lastFile)
+					if reviewErr != nil {
+						result = tools.ToolResult{Output: reviewErr.Error()}
+					} else {
+						result = executeTool(toolCtx, tc, mode, &lastFile)
+					}
 				}
 
 				if result.Success {
@@ -1657,6 +1666,49 @@ func allowedInMode(_ tools.Tool, _ AgentMode) bool {
 	// 模式限制通过 system prompt + 切换时注入的模式通知消息传达,LLM 自行遵守。
 	// executeTool 里仍保留硬拦截作为兜底。
 	return true
+}
+
+// Freeze the target before emitting ToolCallStartMsg. The same fallback
+// path must be used here and in executeToolWithDiagnostics.
+func prepareFileReview(ctx context.Context, tc ToolCall, lastFile string) (context.Context, error) {
+	name := tc.Function.Name
+	if name != "Update" && name != "Write" {
+		return ctx, nil
+	}
+	args, err := tools.ParseArgs(tc.Function.Arguments)
+	if err != nil {
+		return ctx, err
+	}
+	path, _ := args["path"].(string)
+	if name == "Update" {
+		if preview, _ := args["dry_run"].(bool); preview {
+			return ctx, nil
+		}
+		if strings.TrimSpace(path) == "" {
+			path = lastFile
+		}
+	}
+	if path == "" {
+		return ctx, nil
+	}
+	// Apply the same filesystem timeout before review as during execution.
+	type result struct {
+		ctx context.Context
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		pinned, err := tools.PinFileReview(ctx, path, name == "Write")
+		done <- result{pinned, err}
+	}()
+	select {
+	case r := <-done:
+		return r.ctx, r.err
+	case <-ctx.Done():
+		return ctx, ctx.Err()
+	case <-time.After(fsToolTimeout[name]):
+		return ctx, fmt.Errorf("工具 %s 审核前读取文件超时，请重新 Read", name)
+	}
 }
 
 // isReviewable 判断工具在 review 模式下是否需要人工审核。
