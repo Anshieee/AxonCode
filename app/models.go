@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 
 	"axoncode/agent"
 	"axoncode/config"
@@ -10,14 +11,25 @@ import (
 )
 
 // SaveModels applies the same defaults and capability cache as startup.
-// The previous provider archive survives a failed save of the new one.
+// Archive changes (including renames) commit before model.yaml. If saving
+// model.yaml fails, the archive stays committed and active models stay unchanged.
+// Retrying with the same previous name is safe.
 func (s *Service) SaveModels(cfg *config.Config, archive, previous string) (agent.ModelConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.busy() {
 		return s.cfg.Models, runner.ErrBusy
 	}
+	// 存档失败时保留当前模型，并让设置界面显示错误而非保存成功。
+	if archive != "" {
+		if err := config.SaveProviderAs(archive, cfg, previous); err != nil {
+			return s.cfg.Models, err
+		}
+	}
 	if err := config.Save(cfg); err != nil {
+		if archive != "" {
+			return s.cfg.Models, fmt.Errorf("供应商已存档，但保存当前模型失败: %w", err)
+		}
 		return s.cfg.Models, err
 	}
 	loaded, err := config.Load()
@@ -33,15 +45,6 @@ func (s *Service) SaveModels(cfg *config.Config, archive, previous string) (agen
 	tools.SetWriteContentLimit(agent.WriteContentLimitFor(models))
 	s.probeVision()
 	s.emit(Update{Kind: "models", Flash: models.Flash.Model, Pro: models.Pro.Model, State: State{Pin: s.state.Pin}})
-	if archive != "" {
-		if err := config.SaveProvider(archive, cfg); err != nil {
-			s.notice(err.Error())
-		} else if previous != "" && previous != archive {
-			if err := config.DeleteProvider(previous); err != nil {
-				s.notice(err.Error())
-			}
-		}
-	}
 	return models, nil
 }
 

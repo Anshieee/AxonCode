@@ -15,12 +15,15 @@ package config
 //	  pro:   {...}
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -77,31 +80,42 @@ func LoadProviders() (Providers, error) {
 	if err != nil {
 		return nil, err
 	}
-	for name, c := range ps {
-		if migrateConfig(&c) {
-			ps[name] = c
-		}
-	}
+	migrateProviders(ps)
 	return ps, nil
 }
 
-// loadProvidersRaw 读 provider.yaml 原样返回,不做过期 id 迁移 —— 只给 migrateProviderFile 用,
-// 它要靠"迁移前后有没有变"决定是否重写文件。
+// 存档的读改写使用原始配置，避免修改一个供应商时迁移其它供应商。
 func loadProvidersRaw() (Providers, error) {
-	p, err := ProviderPath()
+	path, err := ProviderPath()
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(p)
+	return readProviders(path, false)
+}
+
+func readProviders(path string, forRewrite bool) (Providers, error) {
+	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return Providers{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("读取供应商存档 %s 失败: %w", path, err)
 	}
+	// YAML 类型错误可能包含密钥原文。只报告文件和修复方向，不转发解析器的错误。
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	// 读取时兼容新版字段。重写会丢失当前版本不认识的字段，因此必须严格解析。
+	dec.KnownFields(forRewrite)
 	var ps Providers
-	if err := yaml.Unmarshal(data, &ps); err != nil {
-		return nil, fmt.Errorf("解析 %s: %w", p, err)
+	if err := dec.Decode(&ps); err != nil && err != io.EOF {
+		return nil, fmt.Errorf("解析供应商存档 %s 失败，请检查 YAML 格式和字段", path)
+	}
+	// Unmarshal 只读取第一个文档，直接重写会静默丢失后续内容。
+	switch dec.Decode(new(yaml.Node)) {
+	case io.EOF:
+	case nil:
+		return nil, fmt.Errorf("解析供应商存档 %s 失败，请确保文件只包含一个 YAML 文档", path)
+	default:
+		return nil, fmt.Errorf("解析供应商存档 %s 失败，请检查文件末尾的 YAML 格式", path)
 	}
 	if ps == nil {
 		ps = Providers{}
@@ -109,48 +123,86 @@ func loadProvidersRaw() (Providers, error) {
 	return ps, nil
 }
 
-// SaveProvider 把一份配置按供应商名 upsert 进 provider.yaml(其余供应商原样保留)。
-// custom 统一占 "custom" 一个槽,后配置的覆盖旧的。文件权限 0600(含 api key)。
+// SaveProvider 按名称创建或更新供应商存档。
 func SaveProvider(name string, c *Config) error {
+	return SaveProviderAs(name, c, "")
+}
+
+// SaveProviderAs 将改名和更新作为一次存档提交，失败时旧名称仍然可用。
+func SaveProviderAs(name string, c *Config, previous string) error {
 	if name == "" || c == nil {
 		return nil
 	}
-	ps, err := LoadProviders()
-	if err != nil {
-		// 读失败(文件损坏)就从空开始,免得一份坏文件永久挡住存档。
-		ps = Providers{}
-	}
-	ps[name] = *c
-	return saveProviders(ps)
+	return updateProviders(func(ps Providers) bool {
+		if previous != "" && previous != name {
+			delete(ps, previous)
+		}
+		ps[name] = *c
+		return true
+	})
 }
 
-func saveProviders(ps Providers) error {
-	p, err := ProviderPath()
+// DeleteProvider 只修改存档，名称不存在时无需写入。
+func DeleteProvider(name string) error {
+	return updateProviders(func(ps Providers) bool {
+		if _, ok := ps[name]; !ok {
+			return false
+		}
+		delete(ps, name)
+		return true
+	})
+}
+
+// 同一进程内所有存档变更共用读改写锁，避免并发更新覆盖彼此。
+var providerMu sync.Mutex
+
+func updateProviders(change func(Providers) bool) error {
+	providerMu.Lock()
+	defer providerMu.Unlock()
+	path, err := ProviderPath()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+	ps, err := readProviders(path, true)
+	if err != nil {
 		return err
+	}
+	if !change(ps) {
+		return nil
 	}
 	data, err := yaml.Marshal(ps)
 	if err != nil {
-		return err
+		return fmt.Errorf("编码供应商存档 %s 失败", path)
 	}
-	return os.WriteFile(p, data, 0600)
+	if err := replaceProviderFile(path, bytes.NewReader(data)); err != nil {
+		return fmt.Errorf("保存供应商存档 %s 失败: %w", path, err)
+	}
+	return nil
 }
 
-// DeleteProvider 从 provider.yaml 删掉一个供应商存档。名字不存在视为成功(幂等)。
-// 只动存档 —— model.yaml 里当前生效的配置不受影响。
-func DeleteProvider(name string) error {
-	ps, err := LoadProviders()
+// 临时文件和目标位于同一目录。完成写入、同步和关闭后才替换旧文件。
+func replaceProviderFile(path string, src io.Reader) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".provider-*.tmp") // 0600
 	if err != nil {
 		return err
 	}
-	if _, ok := ps[name]; !ok {
-		return nil
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, err = io.Copy(f, src)
+	if err == nil {
+		err = f.Sync()
 	}
-	delete(ps, name)
-	return saveProviders(ps)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // LoadProvider 取单个供应商的存档配置;不存在返回 (nil, false, nil)。

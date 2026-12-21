@@ -143,10 +143,10 @@ func migrateModelFile() {
 // migrateProviderFile 迁移 ~/.axoncode/provider.yaml 里每个供应商存档。
 // 不迁的话 /provider 一切换就把死 id 从存档写回 model.yaml。
 func migrateProviderFile() {
-	ps, err := loadProvidersRaw()
-	if err != nil || len(ps) == 0 {
-		return
-	}
+	_ = updateProviders(migrateProviders)
+}
+
+func migrateProviders(ps Providers) bool {
 	changed := false
 	for name, c := range ps {
 		if migrateConfig(&c) {
@@ -154,8 +154,5 @@ func migrateProviderFile() {
 			changed = true
 		}
 	}
-	if !changed {
-		return
-	}
-	_ = saveProviders(ps)
+	return changed
 }

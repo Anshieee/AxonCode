@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -208,5 +209,58 @@ func TestReasoningUpdatesNextRequest(t *testing.T) {
 	restored, err := config.Load()
 	if err != nil || restored.Flash.ReasoningEffort != "high" {
 		t.Fatal("configuration was not saved")
+	}
+}
+
+func TestSaveModelsRejectsBrokenProviderArchive(t *testing.T) {
+	s := testService(t, "")
+	path, err := config.ProviderPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const broken = "original: ["
+	if err := os.WriteFile(path, []byte(broken), 0600); err != nil {
+		t.Fatal(err)
+	}
+	models, err := s.SaveModels(&config.Config{Flash: config.ModelEntry{Model: "replacement"}}, "new", "original")
+	if err == nil || models.Flash.Model != "mock" {
+		t.Fatal("archive failure should not activate new models")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != broken {
+		t.Fatal("archive was overwritten")
+	}
+}
+
+func TestSaveModelsArchiveCommittedBeforeModelSaveFailure(t *testing.T) {
+	s := testService(t, "")
+	if err := config.SaveProvider("old", &config.Config{Flash: config.ModelEntry{Model: "old"}}); err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the model path reliably prevents writing on Windows and Unix.
+	path, err := config.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Flash: config.ModelEntry{Model: "replacement"}}
+	models, err := s.SaveModels(cfg, "new", "old")
+	if err == nil || !strings.Contains(err.Error(), "供应商已存档") || models.Flash.Model != "mock" || s.cfg.Models.Flash.Model != "mock" {
+		t.Fatal("expected a partial-save error and unchanged active models")
+	}
+	ps, err := config.LoadProviders()
+	if err != nil || len(ps) != 1 || ps["new"] != *cfg {
+		t.Fatal("expected the complete rename to remain committed")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	models, err = s.SaveModels(cfg, "new", "old")
+	if err != nil || models.Flash.Model != "replacement" {
+		t.Fatal("retry did not activate the saved provider")
 	}
 }
