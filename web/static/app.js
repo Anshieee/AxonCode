@@ -722,7 +722,7 @@ createApp({
       const last = this.messages.length - 1;
       const lastRole = last >= 0 ? this.messages[last].role : '';
       this.openIdx = (this.streaming && lastRole === 'assistant') ? last : -1;
-      this.openThinkingIdx = (this.streaming && lastRole === 'thinking') ? last : -1;
+      this.openThinkingIdx = (this.streaming && this.showThinking && lastRole === 'thinking') ? last : -1;
       this.scrollDown();
     },
 
@@ -888,6 +888,7 @@ createApp({
         case 'show_thinking':
           // 只影响之后的思考显示;已内联的思考消息保留(对齐 TUI 的切换语义)
           this.showThinking = ev.text === 'on';
+          if (!this.showThinking) this.openThinkingIdx = -1;
           break;
         case 'balance':
           // 余额可能从有值变 "-"(切到不支持的供应商),直接覆盖,不用非空守卫。

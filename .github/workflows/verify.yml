@@ -38,6 +38,9 @@ jobs:
           go mod verify
           git diff --exit-code -- go.mod go.sum
           bash scripts/test-ci-scope.sh
+      - name: Web dashboard regression tests
+        if: runner.os == 'Linux'
+        run: node --test web/*.test.cjs
       - name: Static analysis
         run: go vet ./...
       - name: Compile all packages and link frontend variants
