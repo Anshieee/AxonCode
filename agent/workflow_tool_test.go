@@ -64,18 +64,6 @@ func TestHandleWorkflowTool_UnknownAction(t *testing.T) {
 	}
 }
 
-func TestIsWorkflowRun(t *testing.T) {
-	if !isWorkflowRun(wfTool(`{"action":"run","name":"x"}`)) {
-		t.Fatal("run should be detected")
-	}
-	if isWorkflowRun(wfTool(`{"action":"create"}`)) {
-		t.Fatal("create should not be a run")
-	}
-	if isWorkflowRun(ToolCall{Function: ToolCallFunc{Name: "Bash"}}) {
-		t.Fatal("non-Workflow tool should not be a run")
-	}
-}
-
 func TestParseWorkflowToolArgs(t *testing.T) {
 	if v := parseWorkflowToolArgs(""); v != nil {
 		t.Fatalf("empty → nil, got %v", v)

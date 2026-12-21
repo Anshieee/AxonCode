@@ -273,3 +273,62 @@ func TestNonInteractiveTurnDeclinesRequests(t *testing.T) {
 		t.Fatal("question did not receive a response")
 	}
 }
+
+func TestCancelChildReviewKeepsTurnResponsive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	child, stop := context.WithCancel(ctx)
+	defer stop()
+	reply, next := make(chan bool, 1), make(chan bool, 1)
+	source := make(chan agent.Event, 4)
+	source <- agent.ToolCallStartMsg{Name: "KillBash", ReviewCh: reply, ReviewDone: child.Done()}
+	source <- agent.ToolCallStartMsg{Name: "Write", ReviewCh: next}
+	source <- agent.StreamDoneMsg{}
+	close(source)
+	r := New(Options{Interactive: true})
+	turn, err := r.start(ctx, Request{}, func(context.Context) <-chan agent.Event { return source })
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := <-turn.Events()
+	stop()
+	if turn.Review(first.RequestID, true) {
+		t.Fatal("accepted late child approval")
+	}
+	if ev := <-turn.Events(); !ev.Resolved || ev.RequestID != first.RequestID {
+		t.Fatalf("stale prompt: %+v", ev)
+	}
+	second := <-turn.Events()
+	if !turn.Review(second.RequestID, true) {
+		t.Fatal("next review blocked")
+	}
+	for range turn.Events() {
+	}
+	if len(reply) != 0 || len(next) != 1 || !<-next {
+		t.Fatal("wrong approval recipient")
+	}
+}
+
+func TestCancelledChildDiscardsQueuedApproval(t *testing.T) {
+	// Hold publication until both the answer and cancellation are ready.
+	// Receiving an answer first must not forward it to the cancelled child.
+	for range 32 {
+		turn := &Turn{ctx: t.Context(), events: make(chan Event, 2)}
+		done := make(chan struct{})
+		r := New(Options{Interactive: true, Observe: func(ev Event) {
+			if !ev.Resolved {
+				if !turn.Review(ev.RequestID, true) {
+					t.Fatal("live request rejected")
+				}
+				close(done)
+			}
+		}})
+		if _, ok := r.await(turn, agent.ToolCallStartMsg{}, true, done); ok {
+			t.Fatal("forwarded stale approval")
+		}
+		first, last := <-turn.events, <-turn.events
+		if !last.Resolved || last.RequestID != first.RequestID {
+			t.Fatalf("missing resolution: %+v", last)
+		}
+	}
+}

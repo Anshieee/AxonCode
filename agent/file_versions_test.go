@@ -21,43 +21,36 @@ func TestFileVersionsReviewAndDiagnostics(t *testing.T) {
 	write := mkTC("Write", fmt.Sprintf(`{"path":%q,"content":"mine"}`, path))
 	update := mkTC("Update", `{"old_string":"a","new_string":"A"}`)
 	calls := 0
-	run := func(c context.Context, tc ToolCall, want bool) {
+	run := func(tc ToolCall, change string, want bool) {
 		t.Helper()
 		last := path
-		r := executeToolWithDiagnostics(c, tc, AgentMode_Review, &last, func(context.Context, string) string { calls++; return "" })
+		policy := toolPolicy{mode: AgentMode_Review, emit: func(ev Event) {
+			msg := ev.(ToolCallStartMsg)
+			if change != "" {
+				if err := os.WriteFile(path, []byte(change), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			msg.ReviewCh <- true
+		}}
+		r := policy.execute(ctx, tc, &last, func(context.Context, string) string { calls++; return "" })
 		if r.Success != want || !want && !strings.Contains(r.Output, "冲突") {
 			t.Fatal(r)
 		}
 	}
-	create, err := prepareFileReview(ctx, write, path)
-	if err != nil {
-		t.Fatal(err)
+	run(write, "abc", false)
+	run(update, "axy", false)
+	if r := executeTool(ctx, write, AgentMode_Auto, nil); r.Success || !strings.Contains(r.Output, "冲突") {
+		t.Fatal(r)
 	}
-	if err = os.WriteFile(path, []byte("abc"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	run(create, write, false)
-	review, err := prepareFileReview(ctx, update, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(path, []byte("axy"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	run(review, update, false)
-	run(ctx, write, false)
 	if calls != 0 {
 		t.Fatal("diagnostics after conflict")
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "axy" {
 		t.Fatal(string(data), err)
 	}
-	review, err = prepareFileReview(ctx, update, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	run(review, update, true)
-	run(ctx, write, true)
+	run(update, "", true)
+	run(write, "", true)
 	if calls != 2 {
 		t.Fatal(calls)
 	}
@@ -133,5 +126,41 @@ func TestFileVersionsRejectedReview(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
 		t.Fatal(string(data), err)
+	}
+}
+
+func TestPlanPreviewPreservesWriteGuard(t *testing.T) {
+	dir := t.TempDir()
+	tools.SetSandboxWorkspace(dir)
+	t.Cleanup(func() { tools.SetSandboxWorkspace("") })
+	for _, name := range []string{"unread", "stale", "current"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, name)
+			ctx := tools.WithFileVersions(t.Context(), new(tools.FileVersions))
+			put := func(data string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put("abc")
+			if name != "unread" {
+				if r := executeTool(ctx, mkTC("Read", fmt.Sprintf(`{"path":%q}`, path)), AgentMode_Plan, nil); !r.Success {
+					t.Fatal(r)
+				}
+			}
+			if name == "stale" {
+				put("abc xyz")
+			}
+			preview := mkTC("Update", fmt.Sprintf(`{"path":%q,"edits":[{"old_string":"a","new_string":"A"}],"dry_run":true}`, path))
+			if r := executeTool(ctx, preview, AgentMode_Plan, nil); !r.Success {
+				t.Fatal(r)
+			}
+			write := mkTC("Write", fmt.Sprintf(`{"path":%q,"content":"mine"}`, path))
+			r := executeTool(ctx, write, AgentMode_Auto, nil)
+			if r.Success != (name == "current") || !r.Success && !strings.Contains(r.Output, "冲突") {
+				t.Fatal(r)
+			}
+		})
 	}
 }

@@ -30,15 +30,11 @@ type batchMatch struct {
 	old                 string
 }
 
-func (v *FileVersions) batchUpdate(path string, args map[string]any) ToolResult {
+func (v *FileVersions) batchUpdate(path string, args map[string]any, preview bool) ToolResult {
 	for _, key := range []string{"old_string", "new_string", "replace_all"} {
 		if _, ok := args[key]; ok {
 			return ToolResult{Output: "错误: edits 不能与 " + key + " 混用"}
 		}
-	}
-	preview, ok := args["dry_run"].(bool)
-	if _, present := args["dry_run"]; present && !ok {
-		return ToolResult{Output: "错误: dry_run 必须为布尔值"}
 	}
 	items, _ := args["edits"].([]any)
 	if len(items) == 0 {

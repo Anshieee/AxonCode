@@ -266,6 +266,9 @@ func runWorkflowWithProgress(
 	emitText func(string),
 	emitMsg func(Event),
 ) (string, error) {
+	if mode == AgentMode_Plan {
+		return "", fmt.Errorf("当前是 plan 模式，禁止运行 Workflow")
+	}
 	prog := newWfProgress(emitMsg)
 	prog.seedSkeleton(script.Phases, script.Steps) // 运行前就把全部阶段 + 其下步骤显示成清单,逐步点亮
 
@@ -334,6 +337,7 @@ func runWorkflowEmitting(
 			Workspace:    workspace,
 			SkillCatalog: skillCatalog,
 			Mode:         mode,
+			Emit:         prog.emitMsg,
 			FullOutput:   true, // workflow 的 agent 要完整结果(报告/JSON/列表),不限 200 字
 			WantJSON:     call.HasSchema(),
 			Schema:       schema, // 非空 → 注册 structured_output 工具,结果取自工具调用

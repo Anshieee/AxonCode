@@ -20,16 +20,6 @@ type workflowToolArgs struct {
 	Args   string `json:"args"`   // run:可选参数(JSON 或 k=v)
 }
 
-// isWorkflowRun 判断一个工具调用是不是 Workflow(action=run)——用于强制「跑前确认」。
-func isWorkflowRun(tc ToolCall) bool {
-	if tc.Function.Name != "Workflow" {
-		return false
-	}
-	var in workflowToolArgs
-	_ = json.Unmarshal([]byte(tc.Function.Arguments), &in)
-	return strings.EqualFold(strings.TrimSpace(in.Action), "run")
-}
-
 // workflowLoaderFor 按 workspace + home 构造与 TUI 一致的发现器。
 func workflowLoaderFor(workspace string) *workflow.Loader {
 	home, _ := os.UserHomeDir()

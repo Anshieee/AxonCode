@@ -30,12 +30,3 @@ func TestExecuteTool_PlanModeAllowsReads(t *testing.T) {
 		t.Errorf("Read 在 plan 模式下不应被 plan 拦截,得到:%q", res.Output)
 	}
 }
-
-func TestBlockedInPlan(t *testing.T) {
-	blocked := map[string]bool{"Write": true, "Update": true, "Bash": true}
-	for _, name := range []string{"Write", "Update", "Bash", "Read", "Grep", "List", "OCR", "Glob"} {
-		if got := blockedInPlan(name); got != blocked[name] {
-			t.Errorf("blockedInPlan(%q) = %v, 期望 %v", name, got, blocked[name])
-		}
-	}
-}

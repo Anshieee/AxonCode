@@ -78,7 +78,7 @@ func thoroughnessGuidance(level string) string {
 //
 // 与 runSubAgent 同构(独立 history、静默 channel、ctx 预算熔断、无进展断路器),区别:
 //   - 工具表只有 exploreToolNames 里的只读搜索/抓取工具(不含 Explore 自身 → 不递归)
-//   - 以 AgentMode_Plan 调 executeTool,纵深防御:即便工具表被改坏混进写工具,plan 硬拦也挡住
+//   - 执行时再次检查探索白名单和只读权限,纵深防御:即便工具表被改坏混进写工具,plan 硬拦也挡住
 //   - 专用精简 system prompt:强调"只读、查透、尽量并行、只回结论、别贴原文"
 func runExplore(ctx context.Context, in exploreInput) (string, error) {
 	ctx = tools.WithFileVersions(ctx, new(tools.FileVersions))
@@ -166,7 +166,7 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 		roundProgress := false
 		for _, tc := range toolCalls {
 			// 以 plan 模式执行:工具表已只含只读工具,这里再加一道 plan 硬拦兜底(issue #108 同款)。
-			result := executeTool(ctx, tc, AgentMode_Plan, &lastFile)
+			result := (toolPolicy{mode: AgentMode_Plan, scope: exploreToolScope}).execute(ctx, tc, &lastFile, tools.EditDiagnostics)
 			if result.Success {
 				roundProgress = true
 			}

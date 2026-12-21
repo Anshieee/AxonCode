@@ -94,9 +94,10 @@ type RetryNoticeMsg struct {
 	Reason  string        // 触发原因,如 "HTTP 429" / 网络错误
 }
 type ToolCallStartMsg struct { // 即将调用工具
-	Name     string
-	Args     string
-	ReviewCh chan bool // review 模式下的审核通道,nil = 无需审核
+	Name       string
+	Args       string
+	ReviewDone <-chan struct{} `json:"-"` // 子任务可在主回合继续时单独取消
+	ReviewCh   chan bool       // review 模式下的审核通道,nil = 无需审核
 }
 type ToolCallResultMsg struct { // 工具调用返回
 	Name    string
@@ -552,9 +553,9 @@ func coreSystemPrompt(workspace, skillCatalog string) string {
 - docker 沙箱模式下(命令在 Linux 容器里跑、~ 解析为 /root、宿主路径如 /Users/… 不存在):只有项目 workspace 挂载在 /workspace 且持久化,写到容器其它位置(含 ~ 与宿主绝对路径)是临时文件、容器销毁即丢。此时要在 workspace 外建/改宿主文件,别在容器里写一份就声称成功——直接告诉用户该路径在 docker 沙箱不可达、只有项目目录可用,需要的话切到 native/off。
 
 # 模式限制
-- plan 模式:禁止 Write / Update / Bash,其余工具均可使用。
-- auto 模式:全部工具均可使用,无需人工审核。
-- review 模式:所有工具均可使用,但 Write / Update / Bash 需要人工审核确认后才执行,其余工具自动执行。
+- plan 模式:仅允许只读查询、预览和规划，子任务也受此限制。
+- auto 模式:已声明的操作自动执行，Workflow run 仍须确认。
+- review 模式:只读操作直接执行。写入、命令、进程控制、重建索引和外部 MCP 调用等操作逐次确认，子任务同样适用。
 - 每次模式切换时会有一条系统通知明确告诉你当前处于什么模式,严格遵守。
 - 如果当前模式禁止了你需要的工具,告诉用户"当前是 plan 模式,该操作不允许,请用 /auto 切换到 auto 模式"。不要试图绕过限制。
 
@@ -886,37 +887,19 @@ func StartStream(
 			// pendingImageInjects:本轮被 redirect 的 OCR(视觉模型 + 真实外部图)对应的图片路径,
 			// 在 tc 循环收尾处统一追加成带图 user 消息,让模型下一轮直接看图(见 case "OCR",issue #194)。
 			var pendingImageInjects []string
+			policy := toolPolicy{mode: mode, scope: mainToolScope, emit: func(ev Event) { ch <- ev }}
 			for _, tc := range toolCalls {
 				if ctx.Err() != nil {
 					return
 				}
-				// review 模式:对 Write/Update/Bash 发起审核。
-				// Workflow(run) 无论何种模式都强制确认:它会执行模型生成的脚本(进而派子 agent)。
-				var reviewCh chan bool
-				toolCtx := ctx
-				var reviewErr error
-				if (mode == AgentMode_Review && isReviewable(tc.Function.Name)) || isWorkflowRun(tc) {
-					toolCtx, reviewErr = prepareFileReview(ctx, tc, lastFile)
-					if reviewErr == nil {
-						reviewCh = make(chan bool, 1)
-					}
-				}
-				ch <- ToolCallStartMsg{Name: tc.Function.Name, Args: tc.Function.Arguments, ReviewCh: reviewCh}
-				if reviewCh != nil {
-					select {
-					case approved := <-reviewCh:
-						if ctx.Err() != nil {
-							return
-						}
-						if !approved {
-							const rejected = "操作已被用户拒绝 (review 模式)"
-							ch <- ToolCallResultMsg{Name: tc.Function.Name, Output: rejected, Success: false}
-							convo = append(convo, toolResultMessage(tc, rejected))
-							continue
-						}
-					case <-ctx.Done():
+				call, err := policy.authorize(ctx, tc, &lastFile)
+				if err != nil {
+					if ctx.Err() != nil {
 						return
 					}
+					ch <- ToolCallResultMsg{Name: tc.Function.Name, Output: err.Error()}
+					convo = append(convo, toolResultMessage(tc, err.Error()))
+					continue
 				}
 
 				var result tools.ToolResult
@@ -984,6 +967,7 @@ func StartStream(
 								Workspace:    workspace,
 								SkillCatalog: skillCatalog,
 								Mode:         mode,
+								Emit:         policy.emit,
 							})
 							if res.Err != nil {
 								return "", res.Err
@@ -1103,7 +1087,7 @@ func StartStream(
 						}
 						pendingImageInjects = append(pendingImageInjects, img)
 					} else {
-						result = executeTool(ctx, tc, mode, &lastFile)
+						result = call.run(&lastFile, tools.EditDiagnostics)
 					}
 				case "Explore":
 					// 派只读探索子 agent:在独立上下文里搜索本地代码库或外部仓库/网页,只回结论。
@@ -1125,14 +1109,10 @@ func StartStream(
 						}
 					}
 				default:
-					if tc.Function.Name == "CodeGraph" && ctx.Value(interactiveKey{}) == true {
-						toolCtx = tools.WithLSPInstallPrompt(ctx, installPrompt(ch))
+					if tc.Function.Name == "CodeGraph" && mode != AgentMode_Plan && ctx.Value(interactiveKey{}) == true {
+						call.ctx = tools.WithLSPInstallPrompt(call.ctx, installPrompt(ch))
 					}
-					if reviewErr != nil {
-						result = tools.ToolResult{Output: reviewErr.Error()}
-					} else {
-						result = executeTool(toolCtx, tc, mode, &lastFile)
-					}
+					result = call.run(&lastFile, tools.EditDiagnostics)
 				}
 
 				if result.Success {
@@ -1639,13 +1619,10 @@ func streamAttempt(
 // === 工具白名单 / 执行 ===
 
 // buildToolSpecs 组装本轮工具列表。当前所有模式 / 角色拿到的工具表一致(模式与角色限制都靠
-// system prompt + executeTool 兜底,不在这里裁剪),这样前缀缓存稳定。
-func buildToolSpecs(mode AgentMode) []tools.OpenAIToolSpec {
+// toolPolicy 在分派前检查,不在这里裁剪),这样前缀缓存稳定。
+func buildToolSpecs(_ AgentMode) []tools.OpenAIToolSpec {
 	var out []tools.OpenAIToolSpec
 	for _, t := range tools.Tools {
-		if !allowedInMode(t, mode) {
-			continue
-		}
 		out = append(out, t.ToOpenAISpec())
 	}
 	// 动态注入的 MCP 工具:对所有角色可见(子 agent 也能用)。放在内置工具之后,
@@ -1656,33 +1633,12 @@ func buildToolSpecs(mode AgentMode) []tools.OpenAIToolSpec {
 	return out
 }
 
-func allowedInMode(_ tools.Tool, _ AgentMode) bool {
-	// tools 数组不再按模式裁剪:所有模式下暴露全部工具,保持 prefix cache 稳定。
-	// 模式限制通过 system prompt + 切换时注入的模式通知消息传达,LLM 自行遵守。
-	// executeTool 里仍保留硬拦截作为兜底。
-	return true
-}
-
-// Freeze the target before emitting ToolCallStartMsg. The same fallback
-// path must be used here and in executeToolWithDiagnostics.
-func prepareFileReview(ctx context.Context, tc ToolCall, lastFile string) (context.Context, error) {
-	name := tc.Function.Name
+// Pin the effective file target before emitting the review request.
+func prepareFileReview(ctx context.Context, name string, args map[string]any) (context.Context, error) {
 	if name != "Update" && name != "Write" {
 		return ctx, nil
 	}
-	args, err := tools.ParseArgs(tc.Function.Arguments)
-	if err != nil {
-		return ctx, err
-	}
 	path, _ := args["path"].(string)
-	if name == "Update" {
-		if preview, _ := args["dry_run"].(bool); preview {
-			return ctx, nil
-		}
-		if strings.TrimSpace(path) == "" {
-			path = lastFile
-		}
-	}
 	if path == "" {
 		return ctx, nil
 	}
@@ -1706,18 +1662,6 @@ func prepareFileReview(ctx context.Context, tc ToolCall, lastFile string) (conte
 	}
 }
 
-// isReviewable 判断工具在 review 模式下是否需要人工审核。
-func isReviewable(name string) bool {
-	return name == "Write" || name == "Update" || name == "Bash"
-}
-
-// blockedInPlan 判断工具在 plan 模式下是否被禁止执行(只读规划,禁一切写/副作用操作)。
-// plan 模式不裁剪工具表(保持 prefix cache 稳定),全靠 system prompt 让 LLM 自觉;
-// 这里是执行层的硬兜底:模型不听话直接调 Write/Update/Bash 时(issue #108),拦下来。
-func blockedInPlan(name string) bool {
-	return name == "Write" || name == "Update" || name == "Bash"
-}
-
 // fileToolNames 是用于维护 lastFile(模型当前正在编辑的文件)的工具,给 Update 漏 path 时兜底。
 // 只取真正"在读写编辑目标文件"的:Read（打开待编辑文件)/ Write / Update。刻意排除:
 //   - Grep:path 常是目录或"查别的文件",会把 lastFile 污染成非编辑目标
@@ -1734,41 +1678,14 @@ func executeTool(ctx context.Context, tc ToolCall, mode AgentMode, lastFile *str
 }
 
 func executeToolWithDiagnostics(ctx context.Context, tc ToolCall, mode AgentMode, lastFile *string, diagnose func(context.Context, string) string) tools.ToolResult {
-	t := tools.Find(tc.Function.Name)
-	if t == nil {
-		return tools.ToolResult{
-			Output:  fmt.Sprintf("未注册的工具: %s", tc.Function.Name),
-			Success: false,
-		}
-	}
-	if !allowedInMode(*t, mode) {
-		return tools.ToolResult{
-			Output:  fmt.Sprintf("工具 %s 在当前模式 (%s) 不可用", t.Name, mode),
-			Success: false,
-		}
-	}
-	// plan 模式硬拦:只读规划,禁止写/副作用操作(issue #108)。
-	if mode == AgentMode_Plan && blockedInPlan(t.Name) {
-		return tools.ToolResult{
-			Output:  fmt.Sprintf("当前是 plan 模式,禁止 %s(只读规划,不修改文件 / 不执行命令)。请先用 /auto 切换到 auto 模式再执行该操作。", t.Name),
-			Success: false,
-		}
-	}
-	args, err := tools.ParseArgs(tc.Function.Arguments)
-	if err != nil {
-		return tools.ToolResult{
-			Output:  fmt.Sprintf("参数解析失败: %v / raw=%s", err, tc.Function.Arguments),
-			Success: false,
-		}
-	}
-	// 最近文件兜底(issue #81):Update 的 path 为空时,用 lastFile 回填;否则记录本次的 path。
-	if lastFile != nil {
-		p, _ := args["path"].(string)
-		switch {
-		case strings.TrimSpace(p) == "" && t.Name == "Update" && *lastFile != "":
-			args["path"] = *lastFile
-		case strings.TrimSpace(p) != "" && fileToolNames[t.Name]:
-			*lastFile = strings.TrimSpace(p)
+	return (toolPolicy{mode: mode}).execute(ctx, tc, lastFile, diagnose)
+}
+
+func (call *authorizedCall) run(lastFile *string, diagnose func(context.Context, string) string) tools.ToolResult {
+	ctx, t, args := call.ctx, &call.tool, call.args
+	if lastFile != nil && fileToolNames[t.Name] {
+		if path, _ := args["path"].(string); strings.TrimSpace(path) != "" {
+			*lastFile = strings.TrimSpace(path)
 		}
 	}
 	// 纵深防御:Executor 为 nil 的工具(SwitchModel / CreatePlan 等)预期在主/子 agent
@@ -1823,6 +1740,9 @@ var fsToolTimeout = map[string]time.Duration{
 // 这是无 context 取消能力下可接受的代价——关键是工具循环已经解开了)。
 func runExecutorGuarded(ctx context.Context, t *tools.Tool, args map[string]any) tools.ToolResult {
 	run := func() tools.ToolResult {
+		if err := ctx.Err(); err != nil {
+			return tools.ToolResult{Output: err.Error()}
+		}
 		if t.ExecuteContext != nil {
 			return t.ExecuteContext(ctx, args)
 		}

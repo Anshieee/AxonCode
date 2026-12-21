@@ -16,6 +16,7 @@ const (
 
 // Tool 工具定义
 type Tool struct {
+	Operation      func(map[string]any) (Effect, error)             `json:"-"`
 	Name           string                                           `json:"name"`
 	Description    string                                           `json:"description"`
 	Parameters     ToolParam                                        `json:"parameters"`
@@ -187,7 +188,7 @@ var Tools = []Tool{
 		},
 		Executor:       CodeGraph,
 		ExecuteContext: codeGraphContext,
-		ReadOnly:       true,
+		Operation:      graphEffect,
 	},
 	{
 		Name:        "Read",
@@ -222,7 +223,7 @@ var Tools = []Tool{
 		},
 		Executor:       WriteFile,
 		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).WriteFile(args) },
-		ReadOnly:       false,
+		Operation:      Mutation,
 	},
 	{
 		Name: "Update",
@@ -251,7 +252,7 @@ var Tools = []Tool{
 		},
 		Executor:       EditFile,
 		ExecuteContext: func(ctx context.Context, args map[string]any) ToolResult { return versions(ctx).EditFile(args) },
-		ReadOnly:       false,
+		Operation:      updateEffect,
 	},
 	{
 		Name:        "Glob",
@@ -318,7 +319,7 @@ var Tools = []Tool{
 		},
 		Executor:       RunCommand,
 		ExecuteContext: RunCommandContext,
-		ReadOnly:       false,
+		Operation:      Mutation,
 	},
 	{
 		Name:        "BashOutput",
@@ -343,8 +344,8 @@ var Tools = []Tool{
 			},
 			Required: []string{"id"},
 		},
-		Executor: KillBash,
-		ReadOnly: false,
+		Executor:  KillBash,
+		Operation: Mutation,
 	},
 	{
 		Name: "Search",
@@ -591,8 +592,8 @@ var Tools = []Tool{
 		},
 		// Executor 为 nil:在 agent/llm.go 工具循环里被拦截(handleWorkflowTool);
 		// run 动作还会触发跑前确认。子 agent 不该用本工具,靠系统提示词禁止 + nil 兜底。
-		Executor: nil,
-		ReadOnly: false,
+		Executor:  nil,
+		Operation: workflowEffect,
 	},
 	{
 		Name: "Explore",
@@ -672,7 +673,7 @@ var Tools = []Tool{
 			Required: []string{"scope", "content"},
 		},
 		// Executor 为 nil:在 agent/llm.go 工具循环里拦截(需要 workspace 解析项目级路径)。
-		Executor: nil,
-		ReadOnly: false, // 会写 AGENTS.md;plan 只读模式下不可用
+		Executor:  nil,
+		Operation: Mutation,
 	},
 }

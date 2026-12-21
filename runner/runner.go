@@ -96,6 +96,16 @@ type request struct {
 	id     uint64
 	review bool
 	answer chan response
+	done   <-chan struct{}
+}
+
+func (p *request) expired() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
 }
 
 type response struct {
@@ -120,9 +130,13 @@ func (t *Turn) respond(id uint64, review bool, answer response) bool {
 	if pending == nil || pending.id != id || pending.review != review || t.ctx.Err() != nil {
 		return false
 	}
+	if pending.expired() {
+		return false
+	}
 	t.pending = nil
 	pending.answer <- answer
-	return true
+	// Cancellation can race with enqueueing the answer.
+	return t.ctx.Err() == nil && !pending.expired()
 }
 
 func (r *Runner) start(ctx context.Context, req Request, produce func(context.Context) <-chan agent.Event) (*Turn, error) {
@@ -162,17 +176,17 @@ func (r *Runner) run(t *Turn, store *turnStore, source <-chan agent.Event) {
 		case agent.StreamDoneMsg, agent.StreamErrMsg:
 			terminal = msg
 		case agent.ToolCallStartMsg:
-			reply := msg.ReviewCh
-			msg.ReviewCh = nil
+			reply, done := msg.ReviewCh, msg.ReviewDone
+			msg.ReviewCh, msg.ReviewDone = nil, nil
 			if reply == nil {
 				r.publish(t, Event{Message: msg})
-			} else if answer, ok := r.await(t, msg, true); ok {
+			} else if answer, ok := r.await(t, msg, true, done); ok {
 				reply <- answer.approve
 			}
 		case agent.AskUserMsg:
 			reply := msg.ResponseCh
 			msg.ResponseCh = nil
-			if answer, ok := r.await(t, msg, false); ok {
+			if answer, ok := r.await(t, msg, false, nil); ok {
 				reply <- answer.answer
 			}
 		case agent.CompactedMsg:
@@ -223,11 +237,17 @@ func (r *Runner) run(t *Turn, store *turnStore, source <-chan agent.Event) {
 	}
 }
 
-func (r *Runner) await(t *Turn, msg agent.Event, review bool) (response, bool) {
-	if !r.opts.Interactive {
-		return response{}, r.publish(t, Event{Message: msg})
+func (r *Runner) await(t *Turn, msg agent.Event, review bool, done <-chan struct{}) (response, bool) {
+	// A queued child request can expire while another review is open.
+	pending := &request{done: done, review: review}
+	if pending.expired() {
+		return response{}, false
 	}
-	pending := &request{id: nextRequestID.Add(1), review: review, answer: make(chan response, 1)}
+	if !r.opts.Interactive {
+		return response{}, r.publish(t, Event{Message: msg}) && !pending.expired()
+	}
+	pending.id = nextRequestID.Add(1)
+	pending.answer = make(chan response, 1)
 	t.mu.Lock()
 	t.pending = pending
 	t.mu.Unlock()
@@ -240,13 +260,20 @@ func (r *Runner) await(t *Turn, msg agent.Event, review bool) (response, bool) {
 	if !r.publish(t, ev) {
 		return response{}, false
 	}
+	var answer response
 	select {
-	case answer := <-pending.answer:
-		ev.Resolved = true
-		return answer, r.publish(t, ev)
+	case answer = <-pending.answer:
+	case <-done:
 	case <-t.ctx.Done():
 		return response{}, false
 	}
+	// Resolve the UI even when the child was cancelled. If both channels
+	// were ready, select alone cannot give cancellation precedence.
+	ev.Resolved = true
+	if !r.publish(t, ev) || pending.expired() {
+		return response{}, false
+	}
+	return answer, true
 }
 
 func (r *Runner) publish(t *Turn, ev Event) bool {

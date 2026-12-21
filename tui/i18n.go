@@ -371,7 +371,7 @@ var translations = map[string]map[Lang]string{
 		LangZH: "\n**Slash 命令**\n\n" +
 			"- `/plan` — 切到只读模式(仅 Read / List / Grep / Glob / Tree / Search / Fetch / Memory)\n" +
 			"- `/auto` — 切回全工具模式(默认)\n" +
-			"- `/review` — 切到审核模式(Write/Update/Bash 需人工确认)\n" +
+			"- `/review` — 切到审核模式(有副作用的操作需逐次确认)\n" +
 			"- `/mode` — 显示当前模式\n" +
 			"- `/config` — 重新配置 API key (覆盖 `~/.axoncode/model.yaml`)\n" +
 			"- `/provider` — 在已配置的供应商间快捷切换(`/provider [名字]`;配置存于 `~/.axoncode/provider.yaml`。自定义供应商可在 /config 里起名,多份配置各占一槽)\n" +
@@ -408,7 +408,7 @@ var translations = map[string]map[Lang]string{
 		LangEN: "\n**Slash commands**\n\n" +
 			"- `/plan` — Switch to read-only mode (Read / List / Grep / Glob / Tree / Search / Fetch / Memory only)\n" +
 			"- `/auto` — Switch back to full-tools mode (default)\n" +
-			"- `/review` — Switch to review mode (Write/Update/Bash require confirmation)\n" +
+			"- `/review` — Switch to review mode (confirm each operation with side effects)\n" +
 			"- `/mode` — Show current mode\n" +
 			"- `/config` — Reconfigure API key (overwrites `~/.axoncode/model.yaml`)\n" +
 			"- `/provider` — Quick-switch between configured providers (`/provider [name]`; saved in `~/.axoncode/provider.yaml`. Name your custom providers in /config so each gets its own slot)\n" +
