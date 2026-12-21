@@ -229,7 +229,7 @@ type ImageURL struct {
 }
 
 // MarshalJSON 根据是否带图,把 content 序列化成 string 或 array。
-// 同时保证 tool 消息 / 纯 assistant 工具调用消息 在 content 为空时不出现该字段。
+// 工具即使没有输出也要显式返回空串。仅含工具调用的 assistant 消息可省略 content。
 func (m ChatMessage) MarshalJSON() ([]byte, error) {
 	type wire struct {
 		Role             string     `json:"role"`
@@ -256,8 +256,8 @@ func (m ChatMessage) MarshalJSON() ([]byte, error) {
 		w.Content = m.ContentParts
 	case m.Content != "":
 		w.Content = m.Content
-	case m.Role == "user" || m.Role == "system":
-		// **user / system 永远带 content**,哪怕是空串。
+	case m.Role == "user" || m.Role == "system" || m.Role == "tool":
+		// user / system / tool 永远带 content,哪怕是空串。
 		//
 		// 省掉这个字段服务端会直接 400:`Param Incorrect: "content" is not set`。
 		// 而空 user 消息是真会出现的:比如只贴图不打字的消息,在图片读不出来 /
@@ -272,6 +272,10 @@ func (m ChatMessage) MarshalJSON() ([]byte, error) {
 		w.Content = ""
 	}
 	return json.Marshal(w)
+}
+
+func toolResultMessage(tc ToolCall, output string) ChatMessage {
+	return ChatMessage{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: output}
 }
 
 type ToolCall struct {
@@ -1143,14 +1147,9 @@ func StartStream(
 					Output:  result.Output,
 					Success: result.Success,
 				}
-				convo = append(convo, ChatMessage{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Name:       tc.Function.Name,
-					// 本轮合计上限:单条已被 clampToolOutput 限到 96KB,这里再按「本轮所有工具结果合计」收口,
-					// 防止一轮并发多条把上下文顶爆(issue #135)。只截入历史的内容,UI(上方 ToolCallResultMsg)仍展示完整结果。
-					Content: clampTurnToolOutput(tc.Function.Name, result.Output, &turnToolBytes),
-				})
+				// 本轮合计上限只截入历史的内容,UI 仍展示完整结果。
+				output := clampTurnToolOutput(tc.Function.Name, result.Output, &turnToolBytes)
+				convo = append(convo, toolResultMessage(tc, output))
 			}
 			// 视觉模型下被 redirect 的 OCR：把对应图片作为独立 user 消息追加进对话（带 ImagePaths，
 			// renderConvoImages 下一轮按当轮模型能力渲染成 base64 / 路径+OCR，切模型也安全）。

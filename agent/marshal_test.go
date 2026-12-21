@@ -49,23 +49,39 @@ func TestMarshalAssistantWithToolCallsOmitsContentOK(t *testing.T) {
 	}
 }
 
-// TestMarshalToolMessageStillOmits:
-// tool 角色 + 空 content 仍按 omitempty 省略 —— 空的工具结果是正常的,
-// 这条形状线上验证过,不动。
-//
-// 这个测试原先断言的是 **system** 也省略("非 assistant 角色一律 omitempty")。
-// 那只是当初加 assistant 兜底时写的"别误伤其它角色"守卫,并非某个服务端的要求;
-// 而它恰恰锁死了一个真 bug:空的 user / system 消息发出去没有 content 字段,
-// 服务端直接 `Param Incorrect: "content" is not set`,整轮对话失败。
-// 现在 user / system 一律带 content(见 ChatMessage.MarshalJSON 与
-// TestMarshal_UserSystemAlwaysHaveContent),这里改测 tool。
-func TestMarshalToolMessageStillOmits(t *testing.T) {
-	m := ChatMessage{Role: "tool", Content: "", ToolCallID: "call_1"}
-	b, err := json.Marshal(m)
+func TestMarshalToolMessageContent(t *testing.T) {
+	for _, output := range []string{"", "匹配结果"} {
+		assertToolResultJSON(t, ChatMessage{Role: "tool", ToolCallID: "abc", Content: output}, "abc", output)
+	}
+}
+
+func assertToolResultJSON(t *testing.T, msg ChatMessage, id, output string) {
+	t.Helper()
+	b, err := json.Marshal(msg)
 	if err != nil {
-		t.Fatalf("marshal err: %v", err)
+		t.Fatal(err)
 	}
-	if strings.Contains(string(b), `"content"`) {
-		t.Errorf("tool with empty content should still be omitted, got: %s", string(b))
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
 	}
+	if content, ok := got["content"].(string); !ok || content != output {
+		t.Errorf("want content string %q, got %s", output, b)
+	}
+	if got["role"] != "tool" || got["tool_call_id"] != id {
+		t.Errorf("want tool response for %q, got %s", id, b)
+	}
+}
+
+func TestSubAgentAndExploreToolHistory(t *testing.T) {
+	tc := ToolCall{ID: "abc", Type: "function", Function: ToolCallFunc{Name: "Read"}}
+	history := []ChatMessage{
+		{Role: "assistant", ToolCalls: []ToolCall{tc}},
+		toolResultMessage(tc, ""),
+	}
+	got := sanitizeToolPairs(history)
+	if len(got) != 2 || len(got[0].ToolCalls) != 1 || got[1].Name != "Read" {
+		t.Fatalf("lost tool pair: %+v", got)
+	}
+	assertToolResultJSON(t, got[1], tc.ID, "")
 }
