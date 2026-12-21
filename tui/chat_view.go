@@ -126,6 +126,9 @@ func applySegmentMarker(content, kind string) string {
 //	  │  42 + new line
 //	  └ ✗ Bash 失败: exit status 1
 func renderToolsSegment(raw string, width int) string {
+	// 工具输出可能自带跨行颜色。先还原文本再识别工具头、失败标记和 diff，
+	// 每一行的样式由下方的 lipgloss 统一添加。
+	raw = ansi.Strip(raw)
 	if raw == "" {
 		return ""
 	}
@@ -208,42 +211,22 @@ func renderToolHeaderLine(line string, width int, dot string, nameSt, parenSt, a
 
 	// 超宽：第一行放 Name(arg前段)，后续行 4 列缩进续接
 	firstArgBudget := bodyW - ansi.StringWidth(name) - 1 // -1 给 "("
-	if firstArgBudget < 8 {
-		// 名字本身就很长，直接把 arg 放到下一行
-		res := []string{dot + nameSt.Render(name) + parenSt.Render("(")}
-		contW := width - chatSubIndentWidth
-		if contW < 8 {
-			contW = 8
-		}
-		wrapped := wrapPlainLine(arg, contW)
-		for i, wl := range wrapped {
-			suffix := ""
-			if i == len(wrapped)-1 {
-				suffix = parenSt.Render(")")
-			}
-			res = append(res, "    "+argSt.Render(wl)+suffix)
-		}
-		return res
+	head := dot + nameSt.Render(name) + parenSt.Render("(")
+	if firstArgBudget >= 8 {
+		var first string
+		first, arg = takePlainLine(arg, firstArgBudget)
+		head += argSt.Render(first)
 	}
-
-	firstPart := ansi.Cut(arg, 0, firstArgBudget)
-	rest := strings.TrimPrefix(arg, firstPart)
-	res := []string{dot + nameSt.Render(name) + parenSt.Render("(") + argSt.Render(firstPart)}
-	contW := width - chatSubIndentWidth
-	if contW < 8 {
-		contW = 8
-	}
-	wrapped := wrapPlainLine(rest, contW)
+	res := []string{head}
+	// 右括号也占一列，末行放不下时换行，不能为它截掉参数。
+	wrapped := wrapPlainLine(arg+")", max(8, width-chatSubIndentWidth))
 	for i, wl := range wrapped {
+		suffix := ""
 		if i == len(wrapped)-1 {
-			// 最后一行拼 ")"
-			if ansi.StringWidth(wl)+1 > contW && contW > 1 {
-				wl = ansi.Truncate(wl, contW-1, "…")
-			}
-			res = append(res, "    "+argSt.Render(wl)+parenSt.Render(")"))
-		} else {
-			res = append(res, "    "+argSt.Render(wl))
+			wl = strings.TrimSuffix(wl, ")")
+			suffix = parenSt.Render(")")
 		}
+		res = append(res, "    "+argSt.Render(wl)+suffix)
 	}
 	return res
 }
@@ -308,31 +291,40 @@ func renderToolDiffLine(line, rail string, maxW int, lineNoSt, addSt, delSt, hin
 	return out
 }
 
-// wrapPlainLine 按显示宽度对无 ANSI 纯文本硬折行，保证单行绝不超宽。
+// wrapPlainLine 按显示列硬折行。保留空行、空格和完整字素。
 func wrapPlainLine(s string, maxW int) []string {
-	if maxW <= 0 || s == "" {
+	if maxW <= 0 {
 		return []string{s}
 	}
-	if ansi.StringWidth(s) <= maxW {
-		return []string{s}
+	if strings.Contains(s, "\x1b") {
+		s = ansi.Strip(s)
 	}
 	var lines []string
-	rem := s
-	for rem != "" {
-		if ansi.StringWidth(rem) <= maxW {
-			lines = append(lines, rem)
-			break
-		}
-		part := ansi.Cut(rem, 0, maxW)
-		if part == "" {
-			// 极端情况：首字符宽度 > maxW，至少推进一个 rune 防止死循环
-			r := []rune(rem)
-			part = string(r[:1])
-		}
+	for {
+		part, rest := takePlainLine(s, maxW)
 		lines = append(lines, part)
-		rem = strings.TrimPrefix(rem, part)
+		if rest == "" {
+			return lines
+		}
+		s = rest
 	}
-	return lines
+}
+
+// takePlainLine 用同一个字节位置切出首行和余串。调用方必须先去除 ANSI
+// 控制序列，否则转义序列中的可打印字符也会计入显示宽度。
+// ansi.Cut 可能补入后面的颜色复位序列，不能用它的结果推算消耗量。
+func takePlainLine(s string, limit int) (string, string) {
+	cols := 0
+	for pos := 0; pos < len(s); {
+		cluster, w := ansi.FirstGraphemeCluster(s[pos:], ansi.GraphemeWidth)
+		// 即使列宽只有 1，也要完整消耗首个双宽字素。
+		if cols > 0 && w > 0 && cols+w > limit {
+			return s[:pos], s[pos:]
+		}
+		cols += w
+		pos += len(cluster)
+	}
+	return s, ""
 }
 
 // scrollbarDividers 生成 chat 区最右侧 1 列的轻量滚动条：
