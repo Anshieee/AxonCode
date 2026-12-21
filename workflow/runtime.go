@@ -32,6 +32,10 @@ func runBatch(ctx context.Context, baseSeq int, payloads []string, opts RunOptio
 		go func(i int, payload string) {
 			defer wg.Done()
 			seq := baseSeq + i
+			if err := ctx.Err(); err != nil {
+				results[i] = batchResult{Error: err.Error()}
+				return
+			}
 			// resume:命中缓存直接用,不占并发槽、不真跑(Get 需并发安全,见 ResultStore)。
 			if opts.Results != nil {
 				if r, ok := opts.Results.Get(seq); ok {
@@ -39,8 +43,17 @@ func runBatch(ctx context.Context, baseSeq int, payloads []string, opts RunOptio
 					return
 				}
 			}
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results[i] = batchResult{Error: ctx.Err().Error()}
+				return
+			}
 			defer func() { <-sem }()
+			if err := ctx.Err(); err != nil {
+				results[i] = batchResult{Error: err.Error()}
+				return
+			}
 
 			var call AgentCall
 			if err := json.Unmarshal([]byte(payload), &call); err != nil {
@@ -53,6 +66,10 @@ func runBatch(ctx context.Context, baseSeq int, payloads []string, opts RunOptio
 			}
 			res, err := opts.Executor.Agent(ctx, call)
 			if err != nil {
+				results[i] = batchResult{Error: err.Error()}
+				return
+			}
+			if err := ctx.Err(); err != nil {
 				results[i] = batchResult{Error: err.Error()}
 				return
 			}
@@ -72,7 +89,17 @@ func runBatch(ctx context.Context, baseSeq int, payloads []string, opts RunOptio
 // → 注入 args 全局 → 以 ES module 形式加载用户脚本 → 取 default 导出(main)→ invoke 并 await。
 //
 // ctx 取消会传递给 Executor.Agent;脚本本身在 WASM 沙箱里跑,只能通过注入的原语触达外界。
-func Run(ctx context.Context, script *Script, opts RunOptions) (string, error) {
+func Run(ctx context.Context, script *Script, opts RunOptions) (result string, runErr error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	// JS may catch an agent error, but it cannot turn parent cancellation into
+	// a successful workflow and cause the caller to discard resume results.
+	defer func() {
+		if err := ctx.Err(); err != nil {
+			result, runErr = "", err
+		}
+	}()
 	if script == nil {
 		return "", fmt.Errorf("workflow: script 为空")
 	}
@@ -139,6 +166,9 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
 	// __agentSync(payloadJSON) -> resultString:同步阻塞执行一个子 agent。
 	// 用于单独 await 和 pipeline 顺序场景(全在 JS 线程上,无并发)。
 	qc.SetFunc("__agentSync", func(this *qjs.This) (*qjs.Value, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		args := this.Args()
 		if len(args) == 0 {
 			return nil, fmt.Errorf("__agentSync: 缺少参数")
@@ -165,6 +195,9 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
 		if err != nil {
 			return nil, err // → JS 异常 → agent() 的 rejected promise
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if opts.Results != nil {
 			opts.Results.Put(s, result)
 		}
@@ -175,6 +208,9 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
 	// 真并发的安全前提:整个并发只发生在这一次同步 Go 调用「内部」——JS 线程在此阻塞,
 	// 不会有别的 goroutine 触碰 wasm;worker 跑的是纯 Go 的 Executor.Agent。
 	qc.SetFunc("__agentBatch", func(this *qjs.This) (*qjs.Value, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		args := this.Args()
 		if len(args) == 0 {
 			return nil, fmt.Errorf("__agentBatch: 缺少参数")
@@ -189,6 +225,9 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
 			return nil, fmt.Errorf("workflow: 子 agent 总数超过上限 %d(parallel 批量,疑似脚本失控),已中止", maxAgents)
 		}
 		results := runBatch(ctx, base, payloads, opts)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		out, err := json.Marshal(results)
 		if err != nil {
 			return nil, err
@@ -198,6 +237,9 @@ func bindPrimitives(ctx context.Context, qc *qjs.Context, opts RunOptions) {
 
 	// __workflow(name, argsJSON) -> resultString:嵌套调用另一个 workflow(同步阻塞跑完子 workflow)。
 	qc.SetFunc("__workflow", func(this *qjs.This) (*qjs.Value, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		args := this.Args()
 		if len(args) < 2 {
 			return nil, fmt.Errorf("__workflow: 缺少参数")
