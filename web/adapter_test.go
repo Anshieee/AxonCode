@@ -25,6 +25,7 @@ func TestDashboardWithoutTerminal(t *testing.T) {
 	}
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
@@ -49,13 +50,14 @@ func TestDashboardWithoutTerminal(t *testing.T) {
 	}
 	server.OnSetMode("review")
 	await(func(s Snapshot) bool { return s.Mode == "review" })
+	h.Broadcast(Event{Kind: "show_thinking", Text: "on"})
 	r := httptest.NewRequest(http.MethodPost, "/api/input?t="+server.token, strings.NewReader(`{"text":"question"}`))
 	res := httptest.NewRecorder()
 	server.handleInput(res, r)
 	if res.Code != 204 {
 		t.Fatal(res.Code)
 	}
-	await(func(s Snapshot) bool { return s.Streaming && len(s.Messages) >= 2 && s.Messages[1].Content == "hello" })
+	await(func(s Snapshot) bool { return s.Streaming && len(s.Messages) == 3 && s.Messages[2].Content == "hello" })
 	server.OnInput("second")
 	await(func(s Snapshot) bool { return len(s.Queued) == 1 })
 	server.OnInterrupt()
@@ -67,6 +69,19 @@ func TestDashboardWithoutTerminal(t *testing.T) {
 	if len(h0) != 1 || h0[0].Content != "question" {
 		t.Fatalf("lost interrupted question: %+v", h0)
 	}
+	previous := mgr.CurrentConversation()
 	server.OnNewSession()
 	await(func(s Snapshot) bool { return len(s.Messages) == 0 && len(s.Sessions) > 0 })
+	server.OnSwitchSession(previous)
+	await(func(s Snapshot) bool {
+		return !s.Streaming && len(s.Messages) == 1 && s.Messages[0].Content == "question"
+	})
+	server.OnInput("follow up")
+	await(func(s Snapshot) bool { return s.Streaming && len(s.Messages) == 4 && s.Messages[3].Content == "hello" })
+	got := h.SnapshotCopy().Messages
+	if got[0].Content != "question" || got[1].Content != "follow up" || got[2] != (Message{Role: "thinking", Content: "thinking"}) {
+		t.Fatalf("unexpected messages after switching back: %+v", got)
+	}
+	server.OnInterrupt()
+	await(func(s Snapshot) bool { return !s.Streaming })
 }

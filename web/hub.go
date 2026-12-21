@@ -210,6 +210,11 @@ func (h *Hub) copySnapshotLocked() Snapshot {
 	return s
 }
 
+func (h *Hub) resetStreamIndices() {
+	h.openAssistant = -1
+	h.openThinking = -1
+}
+
 // apply 把事件更新到快照,返回(可能被丰富过的)事件用于 fan-out。必须在持锁状态下调用。
 func (h *Hub) apply(ev Event) Event {
 	switch ev.Kind {
@@ -225,8 +230,7 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.ReviewPending = nil
 		h.snap.AskQuestions = nil
 		h.snap.Streaming = true
-		h.openAssistant = -1
-		h.openThinking = -1
+		h.resetStreamIndices()
 
 	case "token":
 		h.openThinking = -1 // 正式回复开始,思考段结束
@@ -259,8 +263,7 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.Messages = append(h.snap.Messages, Message{
 			Role: "tool", ID: id, Name: ev.Name, Args: ev.Args, Status: "running",
 		})
-		h.openAssistant = -1
-		h.openThinking = -1
+		h.resetStreamIndices()
 
 	case "tool_result":
 		// 配对到最近一个同名 running 工具。
@@ -338,8 +341,7 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.ReviewPending = nil
 		h.snap.AskQuestions = nil
 		h.snap.AskRequestID = 0
-		h.openAssistant = -1
-		h.openThinking = -1
+		h.resetStreamIndices()
 
 	case "queued":
 		// 排队待发送列表整份覆盖(TUI 侧每次增删都重推);空 = 队列已清空。
@@ -358,8 +360,7 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.AskQuestions = nil
 		h.snap.AskRequestID = 0
 		h.snap.Queued = nil
-		h.openAssistant = -1
-		h.openThinking = -1
+		h.resetStreamIndices()
 	case "review_request":
 		h.snap.ReviewPending = &ReviewInfo{Name: ev.Name, Args: ev.Args, RequestID: ev.RequestID}
 
@@ -427,7 +428,7 @@ func (h *Hub) apply(ev Event) Event {
 		h.snap.AskRequestID = 0
 		h.snap.Streaming = false
 		h.snap.Queued = nil
-		h.openAssistant = -1
+		h.resetStreamIndices()
 	}
 	return ev
 }

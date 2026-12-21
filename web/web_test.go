@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -97,6 +98,44 @@ func TestHubApply(t *testing.T) {
 	}
 	if s.Streaming {
 		t.Fatalf("streaming should be false after done")
+	}
+}
+
+func TestHubSessionLoadedResetsStream(t *testing.T) {
+	history := []Message{{Role: "user", Content: "saved"}}
+	for _, tc := range []struct {
+		name           string
+		history        []Message
+		prefix, hidden bool
+		kind, role     string
+	}{
+		{"empty", nil, false, false, "reasoning_token", "thinking"},
+		{"shorter", history, true, false, "reasoning_token", "thinking"},
+		{"same length", history, false, false, "reasoning_token", "thinking"},
+		{"hidden", history, false, true, "reasoning_token", "thinking"},
+		{"assistant", history, false, false, "token", "assistant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHub("f", "p", "/tmp/ws", "zh")
+			h.Broadcast(Event{Kind: "show_thinking", Text: "on"})
+			if tc.prefix {
+				h.Broadcast(Event{Kind: "user_message", Text: "question"})
+			}
+			h.Broadcast(Event{Kind: tc.kind, Text: "old"})
+			h.Broadcast(Event{Kind: "session_loaded", Messages: tc.history})
+			if tc.hidden {
+				h.Broadcast(Event{Kind: "show_thinking", Text: "off"})
+			}
+			h.Broadcast(Event{Kind: tc.kind, Text: "ne"})
+			h.Broadcast(Event{Kind: tc.kind, Text: "w"})
+			want := slices.Clone(tc.history)
+			if !tc.hidden {
+				want = append(want, Message{Role: tc.role, Content: "new"})
+			}
+			if got := h.SnapshotCopy().Messages; !slices.Equal(got, want) {
+				t.Fatalf("messages = %+v, want %+v", got, want)
+			}
+		})
 	}
 }
 
