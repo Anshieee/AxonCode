@@ -298,12 +298,7 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 			if result.Success {
 				roundProgress = true
 			}
-			convo = append(convo, ChatMessage{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       tc.Function.Name,
-				Content:    result.Output,
-			})
+			convo = append(convo, toolResultMessage(tc, result.Output))
 		}
 
 		// 调用了 structured_output → 拿到结构化结果即终止(结果是合法 JSON,无需解析正文)。

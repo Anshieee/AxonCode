@@ -170,12 +170,7 @@ func runExplore(ctx context.Context, in exploreInput) (string, error) {
 			if result.Success {
 				roundProgress = true
 			}
-			convo = append(convo, ChatMessage{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Name:       tc.Function.Name,
-				Content:    result.Output,
-			})
+			convo = append(convo, toolResultMessage(tc, result.Output))
 		}
 
 		if roundProgress {

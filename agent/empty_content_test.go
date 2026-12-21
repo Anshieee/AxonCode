@@ -66,19 +66,11 @@ func TestRenderImages_NeverEmptyContent(t *testing.T) {
 	}
 }
 
-// 工具返回空字符串时,写进历史的必须是占位文本而不是空串。
-//
-// 空的 tool 消息序列化出去没有 content 字段 → 服务端 400。现有工具都各自兜了底,
-// 但那是二十多个返回点各自记得的约定;这里是唯一汇聚点,守住它新工具就不用再操心。
-func TestClampTurnToolOutput_NeverEmpty(t *testing.T) {
-	budget := 0
-	got := clampTurnToolOutput("Glob", "", &budget)
-	if strings.TrimSpace(got) == "" {
-		t.Fatal("空工具结果没有被换成占位文本 → 会生成没有 content 字段的 tool 消息")
-	}
-
-	b, _ := json.Marshal(ChatMessage{Role: "tool", ToolCallID: "a", Name: "Glob", Content: got})
-	if !strings.Contains(string(b), `"content"`) {
-		t.Errorf("tool 消息仍然缺 content:%s", b)
+func TestClampTurnToolOutput_PreservesEmptyResult(t *testing.T) {
+	for _, budget := range []int{0, maxToolOutputBytesPerTurn} {
+		spent := budget
+		if got := clampTurnToolOutput("Glob", "", &spent); got != "" || spent != budget {
+			t.Errorf("budget %d: got output %q, spent %d", budget, got, spent)
+		}
 	}
 }

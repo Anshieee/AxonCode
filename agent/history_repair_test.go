@@ -44,7 +44,10 @@ func TestRepairHistory_KeepsToolPairing(t *testing.T) {
 		{Role: "assistant", ToolCalls: []ToolCall{{ID: "a", Type: "function"}}},
 		{Role: "tool", ToolCallID: "a"}, // 空输出
 	}
-	fixed, _ := RepairHistory(in)
+	fixed, rep := RepairHistory(in)
+	if rep.Any() {
+		t.Fatalf("empty tool output is valid, got repair %+v", rep)
+	}
 
 	out := sanitizeToolPairs(fixed)
 	var hasCall, hasResult bool
@@ -54,6 +57,7 @@ func TestRepairHistory_KeepsToolPairing(t *testing.T) {
 		}
 		if m.Role == "tool" && m.ToolCallID == "a" {
 			hasResult = true
+			assertToolResultJSON(t, m, "a", "")
 		}
 	}
 	if !hasCall || !hasResult {
