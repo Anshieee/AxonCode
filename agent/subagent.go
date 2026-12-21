@@ -15,9 +15,7 @@ var streamOnceFn = streamOnce
 // buildSubAgentToolSpecs 子 agent 工具集。已不再按角色过滤工具,所以跟主 agent 的工具表
 // 逐字节一致 —— 刻意如此,保前缀缓存(别为了"藏工具"去按角色裁,裁了工具表分叉就 cache miss)。
 //
-// CreatePlan / Todo / SwitchModel 子 agent 不该用,靠两层兜底(没有 subAgentToolDenylist 那种硬过滤,别去找):
-//  1. runSubAgent 尾部系统提示词明确禁止 CreatePlan / Todo / SwitchModel;
-//  2. 它们 Executor 为 nil,子 agent 走 executeTool 时纵深防护返回失败(不 panic、不生效)。
+// 子任务只执行有执行器的工具，禁止递归派发。权限由 toolPolicy 在分派前检查。
 func buildSubAgentToolSpecs(mode AgentMode) []tools.OpenAIToolSpec {
 	return buildToolSpecs(mode)
 }
@@ -34,6 +32,7 @@ type subAgentInput struct {
 	Workspace    string
 	SkillCatalog string // 与主 agent 同一份 skill 目录,使子 agent 也能用 LoadSkill
 	Mode         AgentMode
+	Emit         func(Event)
 
 	// FullOutput=true 时不限制「<200 字简短总结」,让子 agent 输出完整结果
 	// (审查报告 / JSON / 列表等)。workflow 的 agent() 调用用它;CreatePlan 节点保持简短。
@@ -283,17 +282,17 @@ func executeSubAgent(ctx context.Context, in subAgentInput) subAgentResult {
 		structured := "" // 本轮若调用了 structured_output,捕获其 arguments 作为结构化结果
 		for _, tc := range toolCalls {
 			var result tools.ToolResult
-			switch tc.Function.Name {
-			case "structured_output":
+			switch {
+			case tc.Function.Name == "structured_output" && len(in.Schema) > 0:
 				// schema 结果由这个工具调用提交:arguments 即结果(API 按 schema 序列化,天生合法 JSON)。
 				structured = tc.Function.Arguments
 				result = tools.ToolResult{Output: "已收到结构化结果。", Success: true}
-			case "UpdatePlanStatus":
+			case tc.Function.Name == "UpdatePlanStatus":
 				// 子 agent 想自报状态,吞掉给 OK。scheduler 才是状态来源。
 				// 视为成功(进展),避免无进展断路器误伤纯状态上报。
 				result = tools.ToolResult{Output: "已记录", Success: true}
 			default:
-				result = executeTool(ctx, tc, in.Mode, &lastFile)
+				result = (toolPolicy{mode: in.Mode, scope: childToolScope, emit: in.Emit}).execute(ctx, tc, &lastFile, tools.EditDiagnostics)
 			}
 			if result.Success {
 				roundProgress = true

@@ -370,7 +370,7 @@ func (m *Manager) refreshTools() {
 				Name:        "mcp__" + server + "__" + toolName,
 				Description: fmt.Sprintf("[MCP:%s] %s", server, d.Description),
 				Parameters:  params,
-				ReadOnly:    false, // MCP 工具行为未知,保守当作可写(review 模式会拦)
+				Operation:   tools.Mutation, // MCP 工具行为未知,保守当作可写(review 模式会拦)
 				Executor: func(args map[string]any) tools.ToolResult {
 					// 走 manager 而非直接持 client —— 这样写超时强制 close 后,
 					// callToolWithRestart 能自动重启 + 重试,且新 client 会被引用到。

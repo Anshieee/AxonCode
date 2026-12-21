@@ -95,6 +95,13 @@ func ProbeLSP(out io.Writer, server string, mode SandboxMode) int {
 	}, killProc)
 }
 
+type noInstallKey struct{}
+
+// WithoutLSPInstall keeps read-only queries from bootstrapping a missing server.
+func WithoutLSPInstall(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noInstallKey{}, true)
+}
+
 type installPromptKey struct{}
 
 func WithLSPInstallPrompt(ctx context.Context, confirm lsp.ConfirmInstall) context.Context {
@@ -118,6 +125,9 @@ func queryLSP(ctx context.Context, q lsp.Query) ([]lsp.Item, error) {
 	}
 	m := semantic.manager
 	semantic.Unlock()
+	if ctx.Value(noInstallKey{}) == true {
+		return m.Query(ctx, q)
+	}
 	confirm, _ := ctx.Value(installPromptKey{}).(lsp.ConfirmInstall)
 	return m.QueryWithInstall(ctx, q, confirm)
 }

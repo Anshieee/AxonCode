@@ -47,11 +47,12 @@ func (v *FileVersions) EditFile(args map[string]any) ToolResult {
 	if path == "" {
 		return ToolResult{Output: "错误: path 参数为空", Success: false}
 	}
-	if _, ok := args["edits"]; ok {
-		return v.batchUpdate(path, args)
+	effect, err := updateEffect(args)
+	if err != nil {
+		return ToolResult{Output: "错误: " + err.Error()}
 	}
-	if _, ok := args["dry_run"]; ok {
-		return ToolResult{Output: "错误: dry_run 仅用于 edits"}
+	if _, ok := args["edits"]; ok {
+		return v.batchUpdate(path, args, effect == Query)
 	}
 	oldStr, _ := args["old_string"].(string)
 	newStr, ok := args["new_string"].(string)
