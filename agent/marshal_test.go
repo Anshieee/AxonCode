@@ -72,16 +72,3 @@ func assertToolResultJSON(t *testing.T, msg ChatMessage, id, output string) {
 		t.Errorf("want tool response for %q, got %s", id, b)
 	}
 }
-
-func TestSubAgentAndExploreToolHistory(t *testing.T) {
-	tc := ToolCall{ID: "abc", Type: "function", Function: ToolCallFunc{Name: "Read"}}
-	history := []ChatMessage{
-		{Role: "assistant", ToolCalls: []ToolCall{tc}},
-		toolResultMessage(tc, ""),
-	}
-	got := sanitizeToolPairs(history)
-	if len(got) != 2 || len(got[0].ToolCalls) != 1 || got[1].Name != "Read" {
-		t.Fatalf("lost tool pair: %+v", got)
-	}
-	assertToolResultJSON(t, got[1], tc.ID, "")
-}

@@ -909,13 +909,9 @@ func StartStream(
 							return
 						}
 						if !approved {
-							ch <- ToolCallResultMsg{Name: tc.Function.Name, Output: "操作已被用户拒绝 (review 模式)", Success: false}
-							convo = append(convo, ChatMessage{
-								Role:       "tool",
-								ToolCallID: tc.ID,
-								Name:       tc.Function.Name,
-								Content:    "操作已被用户拒绝 (review 模式)",
-							})
+							const rejected = "操作已被用户拒绝 (review 模式)"
+							ch <- ToolCallResultMsg{Name: tc.Function.Name, Output: rejected, Success: false}
+							convo = append(convo, toolResultMessage(tc, rejected))
 							continue
 						}
 					case <-ctx.Done():
