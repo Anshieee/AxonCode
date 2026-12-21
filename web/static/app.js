@@ -722,8 +722,13 @@ createApp({
       const last = this.messages.length - 1;
       const lastRole = last >= 0 ? this.messages[last].role : '';
       this.openIdx = (this.streaming && lastRole === 'assistant') ? last : -1;
-      this.openThinkingIdx = (this.streaming && lastRole === 'thinking') ? last : -1;
+      this.openThinkingIdx = (this.streaming && this.showThinking && lastRole === 'thinking') ? last : -1;
       this.scrollDown();
+    },
+
+    resetStreamIndices() {
+      this.openIdx = -1;
+      this.openThinkingIdx = -1;
     },
 
     // 应用单条增量事件(与后端 hub.apply 同构)
@@ -738,8 +743,7 @@ createApp({
           // 避免流式期间「上下文」面板先跳成 "—" 再出现新值(与后端 hub.apply 同构)。
           this.reviewPending = null;
           this.streaming = true;
-          this.openIdx = -1;
-          this.openThinkingIdx = -1;
+          this.resetStreamIndices();
           // 状态行:开新一轮,起计时
           this.status = 'thinking';
           this.turnStart = Date.now();
@@ -771,8 +775,7 @@ createApp({
           this.toolCalls.push({ id: ev.id, name: ev.name, args: ev.args || '', status: 'running', output: '' });
           // 内联进对话流;工具后另起 assistant 气泡。
           this.messages.push({ role: 'tool', id: ev.id, name: ev.name, args: ev.args || '', status: 'running', output: '' });
-          this.openIdx = -1;
-          this.openThinkingIdx = -1;
+          this.resetStreamIndices();
           this.status = 'tool';
           break;
         case 'tool_result': {
@@ -820,8 +823,7 @@ createApp({
         case 'done':
         case 'error':
           this.streaming = false;
-          this.openIdx = -1;
-          this.openThinkingIdx = -1;
+          this.resetStreamIndices();
           // 冻结本轮总耗时,状态切到 完成 / 出错
           if (this.turnStart) this.turnElapsed = Date.now() - this.turnStart;
           this.status = ev.kind === 'error' ? 'error' : 'idle';
@@ -850,8 +852,7 @@ createApp({
           break;
         case 'interrupted':
           this.streaming = false;
-          this.openIdx = -1;
-          this.openThinkingIdx = -1;
+          this.resetStreamIndices();
           this.reviewPending = null;
           this.askPending = null;
           this.askRequestId = 0;
@@ -887,6 +888,7 @@ createApp({
         case 'show_thinking':
           // 只影响之后的思考显示;已内联的思考消息保留(对齐 TUI 的切换语义)
           this.showThinking = ev.text === 'on';
+          if (!this.showThinking) this.openThinkingIdx = -1;
           break;
         case 'balance':
           // 余额可能从有值变 "-"(切到不支持的供应商),直接覆盖,不用非空守卫。
@@ -904,7 +906,7 @@ createApp({
           this.usage = null;
           this.reviewPending = null;
           this.streaming = false;
-          this.openIdx = -1;
+          this.resetStreamIndices();
           this.queued = [];
           // 复位状态行,避免残留上一会话的"完成 · 用时"
           this.status = 'idle';
