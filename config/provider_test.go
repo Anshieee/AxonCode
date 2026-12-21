@@ -1,8 +1,16 @@
 package config
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"testing/iotest"
 )
 
 // TestProviderRoundTrip 验证 provider.yaml 的存档/读取/列名闭环:
@@ -206,5 +214,222 @@ func TestDeleteProvider(t *testing.T) {
 	names, err := ProviderNames()
 	if err != nil || len(names) != 1 || names[0] != "my-relay" {
 		t.Fatalf("期望 [my-relay], got %v err=%v", names, err)
+	}
+}
+
+func isolatedProviderPath(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	path, err := ProviderPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestProviderSavePreservesInvalidArchive(t *testing.T) {
+	path := isolatedProviderPath(t)
+	for _, name := range []string{"a", "b"} {
+		if err := SaveProvider(name, &Config{Flash: ModelEntry{APIKey: "fake-original-" + name}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"broken: [", "broken:\n  flash:\n    max_tokens: fake-key\n", "---\nbroken: [", "---\nother: {}\n"} {
+		bad := append(bytes.Clone(original), suffix...)
+		if err := os.WriteFile(path, bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, loadErr := LoadProviders()
+		saveErr := SaveProvider("c", &Config{Flash: ModelEntry{APIKey: "fake-new"}})
+		for op, err := range map[string]error{"load": loadErr, "save": saveErr} {
+			if err == nil || !strings.Contains(err.Error(), providerFileName) || strings.Contains(err.Error(), "fake-") {
+				t.Errorf("%s: expected safe provider error for %q", op, suffix)
+			}
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(bad, after) {
+			t.Errorf("damaged archive changed after save for %q", suffix)
+		}
+	}
+}
+
+func TestProviderSavePreservesOtherRawEntries(t *testing.T) {
+	path := isolatedProviderPath(t)
+	b := Config{Flash: ModelEntry{BaseURL: "https://api.moonshot.cn/v1", Model: "kimi-k2.5", APIKey: "fake-b"}, Pro: ModelEntry{APIKey: "fake-pro"}}
+	if err := SaveProvider("b", &b); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"fake-a", "fake-updated"} {
+		a := Config{Flash: ModelEntry{APIKey: key}}
+		if err := SaveProvider("a", &a); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := loadProvidersRaw()
+		if err != nil || len(raw) != 2 || raw["b"] != b || raw["a"] != a {
+			t.Fatal("upsert changed another provider or lost data")
+		}
+	}
+	if err := DeleteProvider("a"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := loadProvidersRaw()
+	if err != nil || len(raw) != 1 || raw["b"] != b {
+		t.Fatal("delete changed another provider")
+	}
+	if info, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatal("provider file should be private")
+	}
+}
+
+func TestProviderSaveReadError(t *testing.T) {
+	path := isolatedProviderPath(t)
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	err := SaveProvider("c", &Config{Flash: ModelEntry{APIKey: "fake-new"}})
+	if err == nil || strings.Contains(err.Error(), "fake-new") || !strings.Contains(err.Error(), "读取") {
+		t.Fatal("expected safe read error")
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatal("unexpected directory changes")
+	}
+}
+
+func TestProviderPartialWritePreservesArchive(t *testing.T) {
+	path := isolatedProviderPath(t)
+	cfg := Config{Flash: ModelEntry{APIKey: "fake-original"}}
+	if err := SaveProvider("a", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First copy a partial document to the temporary file, then fail mid-copy.
+	src := io.MultiReader(strings.NewReader("a: {flash: {api_key: fake-partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if err := replaceProviderFile(path, src); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected copy failure, got %v", err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("failed save modified archive")
+	}
+	if saved, ok, err := LoadProvider("a"); err != nil || !ok || *saved != cfg {
+		t.Fatal("original provider no longer readable")
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 {
+		t.Fatal("temporary file left behind")
+	}
+}
+
+func TestProviderConcurrentUpdatesAndRename(t *testing.T) {
+	isolatedProviderPath(t)
+	var wg sync.WaitGroup
+	for _, name := range []string{"a", "b", "c", "d"} {
+		wg.Go(func() {
+			if err := SaveProvider(name, &Config{Flash: ModelEntry{Model: name}}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if err := SaveProviderAs("new", &Config{Flash: ModelEntry{Model: "updated"}}, "a"); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := loadProvidersRaw()
+	if err != nil || len(ps) != 4 || ps["new"].Flash.Model != "updated" {
+		t.Fatal("lost provider during update")
+	}
+	if _, exists := ps["a"]; exists {
+		t.Fatal("old provider name remained")
+	}
+	for _, name := range []string{"b", "c", "d"} {
+		if ps[name].Flash.Model != name {
+			t.Errorf("lost provider %s", name)
+		}
+	}
+}
+
+func TestProviderFirstSave(t *testing.T) {
+	path := isolatedProviderPath(t)
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Fatal("expected a fresh home")
+	}
+	cfg := Config{Flash: ModelEntry{Model: "first", APIKey: "fake-first"}}
+	if err := SaveProvider("first", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := LoadProviders()
+	if err != nil || len(ps) != 1 || ps["first"] != cfg {
+		t.Fatal("first provider did not round trip")
+	}
+}
+
+func TestProviderUnknownFieldsAllowReadOnly(t *testing.T) {
+	path := isolatedProviderPath(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const original = "a:\n  flash: {model: example, future_option: fake-secret}\n"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, ok, err := LoadProvider("a"); err != nil || !ok || cfg.Flash.Model != "example" {
+		t.Fatal("unknown field blocked provider selection")
+	}
+	for _, err := range []error{SaveProvider("b", &Config{}), DeleteProvider("a")} {
+		if err == nil || strings.Contains(err.Error(), "fake-secret") {
+			t.Fatal("expected safe rejection of a lossy rewrite")
+		}
+	}
+	migrateProviderFile()
+	if data, err := os.ReadFile(path); err != nil || string(data) != original {
+		t.Fatal("unknown field lost")
+	}
+}
+
+func TestProviderTrailingDocumentErrors(t *testing.T) {
+	path := isolatedProviderPath(t)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ tail, want string }{
+		{"bad: [fake-secret", "格式"},
+		{"other: {}", "一个 YAML 文档"},
+		{"", "一个 YAML 文档"},
+	} {
+		if err := os.WriteFile(path, []byte("a: {}\n---\n"+tc.tail), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadProviders(); err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "fake-secret") {
+			t.Errorf("expected safe %q error for trailing document", tc.want)
+		}
+	}
+}
+
+func TestProviderRenameFailureCleansTemp(t *testing.T) {
+	path := isolatedProviderPath(t)
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A non-empty directory cannot be replaced by a regular file.
+	original := filepath.Join(path, "original")
+	if err := os.WriteFile(original, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := replaceProviderFile(path, strings.NewReader("new: {}"))
+	var link *os.LinkError
+	if !errors.As(err, &link) || link.Op != "rename" {
+		t.Fatalf("expected rename failure, got %v", err)
+	}
+	if data, err := os.ReadFile(original); err != nil || string(data) != "keep" {
+		t.Fatal("existing target changed")
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatal("temporary file left after rename failure")
 	}
 }
