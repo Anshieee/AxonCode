@@ -1,9 +1,18 @@
 package agent
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"axoncode/workflow"
 )
 
 func TestWorkflowJournal_PersistReloadResume(t *testing.T) {
@@ -35,6 +44,99 @@ func TestWorkflowJournal_PersistReloadResume(t *testing.T) {
 	}
 	if _, ok := j3.Get(0); ok {
 		t.Fatal("脚本变更后不应命中旧缓存")
+	}
+}
+
+func TestWorkflowJournal_InterruptedParallelCanResume(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	script := &workflow.Script{Name: "interrupted-parallel", Source: `export default async function main() {
+  const first = await agent("first");
+  const second = await parallel([() => agent("second")]);
+  return JSON.stringify([first, second[0]]);
+}`}
+	journal, _, persisted := openWorkflowJournal(script, nil, "")
+	if !persisted {
+		t.Fatal("journal was not persisted")
+	}
+	journal.Put(0, "saved")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	emitText := func(string) { cancel() }
+	emitEvent := func(Event) {}
+	got, err := runWorkflowWithProgress(ctx, ModelConfig{}, AgentMode_Auto, t.TempDir(), "", script, nil, emitText, emitEvent)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %q, %v; want context.Canceled", got, err)
+	}
+	reloaded, count, persisted := openWorkflowJournal(script, nil, "")
+	if !persisted || count != 1 {
+		t.Fatalf("journal after cancellation: persisted=%v, count=%d", persisted, count)
+	}
+	if value, ok := reloaded.Get(0); !ok || value != "saved" {
+		t.Fatalf("saved checkpoint = %q, %v", value, ok)
+	}
+	var calls int
+	got, err = workflow.Run(context.Background(), script, workflow.RunOptions{
+		Results: reloaded,
+		Executor: workflow.ExecutorFunc(func(_ context.Context, call workflow.AgentCall) (string, error) {
+			calls++
+			return "resumed:" + call.Prompt, nil
+		}),
+	})
+	if err != nil || got != `["saved","resumed:second"]` || calls != 1 {
+		t.Fatalf("resumed Run = %q, %v, calls=%d", got, err, calls)
+	}
+}
+
+func TestWorkflowJournal_CancelRunningParallelAndResume(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("AXONCODE_LSP", "off")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	var calls atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 2 {
+			stop()
+			<-release
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+	}))
+	defer func() { close(release); srv.Close() }()
+	cfg := ModelConfig{Flash: ModelEntry{BaseURL: srv.URL, Model: "test", ContextWindow: 20000, MaxTokens: 1024}}
+	script := &workflow.Script{Name: "running-parallel", Source: `export default async function main() {
+  const first = await agent("first");
+  const second = await parallel([() => agent("second")]);
+  return JSON.stringify([first, second[0]]);
+}`}
+	got, err := runWorkflowWithProgress(ctx, cfg, AgentMode_Auto, t.TempDir(), "", script, nil, func(string) {}, func(Event) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %q, %v; want context.Canceled", got, err)
+	}
+	journal, count, persisted := openWorkflowJournal(script, nil, "")
+	if !persisted || count != 1 {
+		t.Fatalf("journal after cancellation: persisted=%v, count=%d", persisted, count)
+	}
+	if value, ok := journal.Get(0); !ok || value != "finished" {
+		t.Fatalf("completed checkpoint = %q, %v", value, ok)
+	}
+	resumeCalls := 0
+	got, err = workflow.Run(context.Background(), script, workflow.RunOptions{
+		Results: journal,
+		Executor: workflow.ExecutorFunc(func(_ context.Context, call workflow.AgentCall) (string, error) {
+			resumeCalls++
+			return "resumed:" + call.Prompt, nil
+		}),
+	})
+	if err != nil || got != `["finished","resumed:second"]` || resumeCalls != 1 {
+		t.Fatalf("resumed Run = %q, %v, calls=%d", got, err, resumeCalls)
 	}
 }
 

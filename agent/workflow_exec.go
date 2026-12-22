@@ -287,6 +287,9 @@ func runWorkflowWithProgress(
 	if err != nil {
 		return "", err // 保留全部 journal(父+子),下次重跑可 resume
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	prog.discardAll() // 整体成功:清掉父+所有子 journal,下次是全新运行
 	return result, nil
 }
