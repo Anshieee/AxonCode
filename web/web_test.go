@@ -42,6 +42,7 @@ func TestDashboardProjectsRuntimeRequestsAndRejectsStaleDecisions(t *testing.T) 
 		{`{"requestId":9,"approve":true}`, http.StatusNoContent},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/api/review?t="+srv.token, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		srv.handleReview(w, req)
 		if w.Code != tc.code {
@@ -296,7 +297,7 @@ func TestServerAuthAndCallbacks(t *testing.T) {
 		t.Fatal("OnAskAnswer not called")
 	}
 
-	// POST /api/interrupt → 回调被触发(无 body)
+	// POST /api/interrupt → 回调被触发(提交空对象)
 	postJSON(t, base+"/api/interrupt?t="+token, map[string]any{})
 	select {
 	case <-gotInterrupt:

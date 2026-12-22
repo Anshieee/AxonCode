@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -274,6 +276,55 @@ func (s *Server) authed(r *http.Request) bool {
 	return false
 }
 
+// 浏览器写请求必须同源。无 Origin 的非浏览器客户端须显式传 ?t=，
+// 不能仅凭自动附带的 Cookie 写入。
+func (s *Server) validWriteOrigin(r *http.Request) bool {
+	sites := r.Header.Values("Sec-Fetch-Site")
+	if len(sites) > 1 || len(sites) == 1 && sites[0] != "same-origin" {
+		return false
+	}
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
+		return len(sites) == 0 && r.URL.Query().Get("t") == s.token
+	}
+	if len(origins) != 1 || !strings.EqualFold(origins[0], "http://"+r.Host) {
+		return false
+	}
+	// 用本次连接的实际目的地址约束 Host，兼容通配监听和 Relisten。
+	local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	host, port, err := net.SplitHostPort(r.Host)
+	if err != nil && local.Port == 80 {
+		host, port, err = net.SplitHostPort(r.Host + ":80")
+	}
+	if err != nil || port != strconv.Itoa(local.Port) {
+		return false
+	}
+	return net.ParseIP(host).Equal(local.IP) || local.IP.IsLoopback() && strings.EqualFold(host, "localhost")
+}
+
+// readPost 在业务回调前统一验证凭据、来源和请求格式。无参数时也提交 {}。
+func readPost[T any](s *Server, w http.ResponseWriter, r *http.Request, body *T) bool {
+	if r.Method != http.MethodPost || !s.authed(r) || !s.validWriteOrigin(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	}
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" || len(r.Header.Values("Content-Type")) != 1 {
+		http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	// 解码到指针以区分 null 和空对象，并拒绝尾随内容。
+	dec := json.NewDecoder(r.Body)
+	if dec.Decode(&body) != nil || body == nil || dec.Decode(new(json.RawMessage)) != io.EOF {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if !s.authed(r) {
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -282,7 +333,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	// 首次带 token 访问 → 种 cookie,后续 API 请求免带 ?t=。
 	if r.URL.Query().Get("t") == s.token {
 		http.SetCookie(w, &http.Cookie{
-			Name: "axoncode_token", Value: s.token, Path: "/", HttpOnly: true,
+			Name: "axoncode_token", Value: s.token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		})
 	}
 	// 禁止浏览器缓存内嵌静态资源 —— go:embed 文件 modtime 为零值,否则浏览器会一直用旧的
@@ -340,15 +391,10 @@ func writeSSE(w http.ResponseWriter, event string, payload any) {
 }
 
 func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	var body struct {
 		Text string `json:"text"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readPost(s, w, r, &body) {
 		return
 	}
 	if s.OnInput != nil && body.Text != "" {
@@ -358,16 +404,11 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	var body struct {
 		RequestID uint64 `json:"requestId"`
 		Approve   bool   `json:"approve"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readPost(s, w, r, &body) {
 		return
 	}
 	if s.OnReview == nil || !s.OnReview(body.RequestID, body.Approve) {
@@ -379,16 +420,11 @@ func (s *Server) handleReview(w http.ResponseWriter, r *http.Request) {
 
 // handleAskAnswer 接收浏览器对 AskUser 选择题的作答(answer 为答案 JSON 字符串)。
 func (s *Server) handleAskAnswer(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	var body struct {
 		RequestID uint64 `json:"requestId"`
 		Answer    string `json:"answer"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readPost(s, w, r, &body) {
 		return
 	}
 	if s.OnAskAnswer == nil || !s.OnAskAnswer(body.RequestID, body.Answer) {
@@ -398,10 +434,9 @@ func (s *Server) handleAskAnswer(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleInterrupt 接收浏览器的"停止"请求,中断当前执行(无 body)。
+// handleInterrupt 接收浏览器的"停止"请求,中断当前执行(提交空对象)。
 func (s *Server) handleInterrupt(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if !readPost(s, w, r, &struct{}{}) {
 		return
 	}
 	if s.OnInterrupt != nil {
@@ -410,10 +445,9 @@ func (s *Server) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleCompact 触发手动压缩当前会话(无 body),经回调回注 TUI。
+// handleCompact 触发手动压缩当前会话(提交空对象),经回调回注 TUI。
 func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if !readPost(s, w, r, &struct{}{}) {
 		return
 	}
 	if s.OnCompact != nil {
@@ -451,18 +485,13 @@ func (s *Server) handleMcpList(w http.ResponseWriter, r *http.Request) {
 
 // handleMcpAdd 添加 MCP server。body: {name, command, args(空格分隔), url}。stdio 与 http 二选一。
 func (s *Server) handleMcpAdd(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	var body struct {
 		Name    string `json:"name"`
 		Command string `json:"command"`
 		Args    string `json:"args"`
 		URL     string `json:"url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readPost(s, w, r, &body) {
 		return
 	}
 	name := strings.TrimSpace(body.Name)
@@ -523,15 +552,10 @@ func (s *Server) handleSkillList(w http.ResponseWriter, r *http.Request) {
 // handleSkillInstall 从 GitHub URL / 本地路径安装 skill(同步,可能耗时几秒)。
 // catalog 每轮重建,装完下一轮自动可见,无需回注 TUI。
 func (s *Server) handleSkillInstall(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	var body struct {
 		Src string `json:"src"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readPost(s, w, r, &body) {
 		return
 	}
 	src := strings.TrimSpace(body.Src)
@@ -560,15 +584,10 @@ type skillSearchItem struct {
 
 // handleSkillSearch 从 Clawhub 搜索 skill。body: {query}。
 func (s *Server) handleSkillSearch(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	var body struct {
 		Query string `json:"query"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readPost(s, w, r, &body) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -591,16 +610,11 @@ func (s *Server) handleSkillSearch(w http.ResponseWriter, r *http.Request) {
 
 // handleSkillInstallSource 安装一个搜索结果(Clawhub)。body: {sourceId, remoteRef}。
 func (s *Server) handleSkillInstallSource(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	var body struct {
 		SourceID  string `json:"sourceId"`
 		RemoteRef string `json:"remoteRef"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readPost(s, w, r, &body) {
 		return
 	}
 	sourceID := strings.TrimSpace(body.SourceID)
@@ -654,23 +668,14 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 // postField 是控制类 POST 端点的公共骨架:校验 auth + method,解析 body 里的 field 字段,
-// 调回调。field 为空字符串时表示无 body(如新建会话),cb 直接调。
+// 调回调。field 为空字符串时表示无需参数(如新建会话),cb 直接调。
 func (s *Server) postField(w http.ResponseWriter, r *http.Request, field string, cb func(string)) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	var body map[string]string
+	if !readPost(s, w, r, &body) {
 		return
 	}
-	val := ""
-	if field != "" {
-		var body map[string]string
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
-		}
-		val = body[field]
-	}
 	if cb != nil {
-		cb(val)
+		cb(body[field])
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -692,16 +697,11 @@ func (s *Server) handleSwitch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSessionRename(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) || r.Method != http.MethodPost {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 	var body struct {
 		ID    string `json:"id"`
 		Title string `json:"title"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !readPost(s, w, r, &body) {
 		return
 	}
 	if s.OnRenameSession != nil && body.ID != "" {

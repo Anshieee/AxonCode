@@ -4,10 +4,22 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 // 直接运行仪表盘的事件处理方法，跳过 DOM 挂载和 SSE 连接。
-const dashboard = vm.runInNewContext(readFileSync(require.resolve('./static/app.js'), 'utf8'), {
+const context = {
   Vue: { createApp: options => ({ mount: () => options }) },
   marked: { setOptions() {} },
   localStorage: { getItem: () => null },
+};
+const dashboard = vm.runInNewContext(readFileSync(require.resolve('./static/app.js'), 'utf8'), context);
+
+test('interrupt sends a JSON object like other dashboard writes', async () => {
+  let request;
+  context.fetch = async (url, options) => { request = { url, ...options }; };
+  const app = { ...dashboard.methods, streaming: true };
+  await app.interrupt();
+  assert.equal(request.url, '/api/interrupt');
+  assert.equal(request.method, 'POST');
+  assert.equal(request.headers['Content-Type'], 'application/json');
+  assert.equal(request.body, '{}');
 });
 
 for (const [name, historySize, oldSize, kind, role] of [
