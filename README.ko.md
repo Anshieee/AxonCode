@@ -10,6 +10,8 @@ DeepSeek 및 OpenAI 호환 API · 내장 코드 그래프와 로컬 OCR · Go로
 
 [![Go](https://img.shields.io/badge/Go-1.25.8%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/) [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
+<img src="assets/demo.gif" alt="AxonCode 터미널 데모" width="840" />
+
 </div>
 
 AxonCode는 프로젝트 디렉터리에서 실행됩니다. 자연어로 코드 설명, 호출 관계 검색, 파일 수정 또는 작업 수행을 요청하면 필요에 따라 프로젝트를 읽고 도구를 호출합니다. 기본 검토 모드에서는 파일 쓰기와 셸 명령 실행 전에 사용자 확인을 받습니다.
