@@ -14,8 +14,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
-<!-- 录好 Demo 后，将文件放到 assets/demo.gif 并取消下面这行注释 -->
-<!-- <img src="assets/demo.gif" alt="AxonCode TUI Demo" width="840" /> -->
+<img src="assets/demo.gif" alt="AxonCode 终端演示" width="840" />
 
 </div>
 

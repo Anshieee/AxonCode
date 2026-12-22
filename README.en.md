@@ -14,8 +14,7 @@ Terminal TUI · Browser Web UI · Scriptable `exec` · DeepSeek, Kimi, Qwen & an
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
 
-<!-- After recording your demo, place it at assets/demo.gif and uncomment the line below -->
-<!-- <img src="assets/demo.gif" alt="AxonCode TUI Demo" width="840" /> -->
+<img src="assets/demo.gif" alt="AxonCode TUI Demo" width="840" />
 
 </div>
 
