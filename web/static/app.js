@@ -2,7 +2,18 @@
    通过 SSE 镜像终端会话,POST 回注输入 / review 确认。 */
 const { createApp } = Vue;
 
-marked.setOptions({ breaks: true, gfm: true });
+// 所有消息共用同一白名单，不加载消息中的远程资源。
+const markdownPolicy = {
+  ALLOWED_TAGS: [
+    'p', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
+    'ul', 'ol', 'li', 'pre', 'code', 'strong', 'b', 'em', 'i', 'del', 's', 'a',
+    'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+  ],
+  ALLOWED_ATTR: ['href', 'title', 'align', 'start'],
+  ALLOW_DATA_ATTR: false,
+  ALLOW_ARIA_ATTR: false,
+  ALLOWED_URI_REGEXP: /^(?:https?:\/\/|mailto:|#|[^:/?#\\]+(?:[/?#]|$)|\/(?![\/\\])|\?)/i,
+};
 
 // 跟 TUI 同步的 web UI 文案。lang 由后端快照 / lang 事件同步(读 ~/.axoncode/meta.json)。
 const I18N = {
@@ -301,7 +312,18 @@ createApp({
       return dict[key] || (I18N.zh[key] || key);
     },
     render(text) {
-      try { return marked.parse(text || ''); } catch (_) { return text || ''; }
+      const source = text || '';
+      try {
+        if (DOMPurify.isSupported) {
+          const html = marked.parse(source, { breaks: true, gfm: true });
+          return DOMPurify.sanitize(html, markdownPolicy);
+        }
+      } catch (_) {
+        // 解析或清洗失败时，v-html 仍然只能接收转义后的文本。
+      }
+      const plain = document.createElement('div');
+      plain.textContent = source;
+      return plain.innerHTML.replace(/\r\n?|\n/g, '<br>');
     },
     // 代码图谱状态 token → 可读标签(对齐 TUI 的 codegraph.* 文案)
     cgLabel(s) {
