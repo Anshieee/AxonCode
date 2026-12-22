@@ -52,6 +52,7 @@ func TestDashboardWithoutTerminal(t *testing.T) {
 	await(func(s Snapshot) bool { return s.Mode == "review" })
 	h.Broadcast(Event{Kind: "show_thinking", Text: "on"})
 	r := httptest.NewRequest(http.MethodPost, "/api/input?t="+server.token, strings.NewReader(`{"text":"question"}`))
+	r.Header.Set("Content-Type", "application/json")
 	res := httptest.NewRecorder()
 	server.handleInput(res, r)
 	if res.Code != 204 {

@@ -588,7 +588,7 @@ createApp({
     async interrupt() {
       // 乐观地先停掉本地 streaming 态;真正中断由后端广播 interrupted 再次确认。
       this.streaming = false;
-      await fetch('/api/interrupt', { method: 'POST' }).catch(() => {});
+      await this.post('/api/interrupt');
     },
     // —— 左栏操作:压缩会话 / MCP 管理 / Skill 管理 ——
     async compact() {
