@@ -32,15 +32,8 @@ func HeritageLangs() []string {
 // (见下方 Parse 里的 ParseStoppedEarly 判断)。上限有 maxFileSize(1 MiB)兜着,
 // 所以最坏也就 baseParseTimeout + 10×perMiB,且跑在后台索引里,不挡前台。
 func parseTimeout(srcLen int) time.Duration {
-	if d := parseBudgetOverride.Load(); d > 0 {
-		return time.Duration(d)
-	}
 	return baseParseTimeout + time.Duration(srcLen/(100<<10))*perChunkParseTimeout
 }
-
-// parseBudgetOverride 仅供测试改写解析预算 —— 截断路径没法用正常输入稳定触发
-// (取决于机器快慢),只能把预算压到必然超时。生产代码永不写它,0 = 未设置。
-var parseBudgetOverride atomic.Int64
 
 const (
 	baseParseTimeout     = 1 * time.Second // 起步预算(小文件绰绰有余)
@@ -160,6 +153,10 @@ func (p *tsParser) tagger(name string, lang *gts.Language, entry *grammars.LangE
 }
 
 func (p *tsParser) Parse(relPath string, src []byte) (ParseResult, error) {
+	return p.parseWith(relPath, src, (*gts.Parser).Parse)
+}
+
+func (p *tsParser) parseWith(relPath string, src []byte, parse func(*gts.Parser, []byte) (*gts.Tree, error)) (ParseResult, error) {
 	entry := grammars.DetectLanguage(relPath)
 	if entry == nil || !tsAllowed[entry.Name] {
 		return ParseResult{}, nil // 不识别 / 不在白名单 → 跳过(走 Grep)
@@ -182,7 +179,7 @@ func (p *tsParser) Parse(relPath string, src []byte) (ParseResult, error) {
 		err  error
 	}
 	ch := make(chan parseOut, 1)
-	go func() { tr, e := parser.Parse(src); ch <- parseOut{tr, e} }()
+	go func() { tr, e := parse(parser, src); ch <- parseOut{tr, e} }()
 	var tree *gts.Tree
 	select {
 	case r := <-ch:
