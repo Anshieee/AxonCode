@@ -18,78 +18,49 @@ import (
 // 半份符号比没有更糟:CodeGraph 会自信地回答"查不到这个函数",模型据此以为它不存在;
 // 而返回空结果时模型会退回 Grep,至少能找到。所以残缺树一律整份丢弃。
 
-const truncTestSrc = `pub struct Alpha { a: u32 }
+const truncTestSrc = "fn a() {} fn b() {} fn c() {}"
 
-pub fn beta() -> u32 { 1 }
+// 在第一个函数结束处报告提前 EOF，解析器可能自行恢复后续定义。
+type earlyEOF struct{}
 
-pub enum Gamma { A, B }
-
-fn delta(x: &Receipt, json: bool) -> Result<()> {
-    if json {
-        match x.operation {
-            Op::List => println!("{}", to_pretty(&x.records)?),
-            Op::Status => match x.records.first() {
-                Some(r) => println!("{}", to_pretty(r)?),
-                None if x.is_error() => {}
-                None => println!("{}", to_pretty(x)?),
-            },
-            _ => println!("{}", to_pretty(x)?),
-        }
-    }
-    Ok(())
+func (earlyEOF) Next() gts.Token {
+	const end = uint32(len("fn a() {}"))
+	return gts.Token{StartByte: end, EndByte: end}
 }
-`
 
-// parseRustWith 用指定预算解析,返回 definition 数和库报告的停止原因。
-func parseRustWith(t *testing.T, src string, micros uint64) (defs int, rt gts.ParseRuntime) {
-	t.Helper()
+func parseWithEarlyEOF(p *gts.Parser, src []byte) (*gts.Tree, error) {
+	return p.ParseWithTokenSource(src, earlyEOF{})
+}
+
+func TestTruncatedParse_IsSilent(t *testing.T) {
 	e := grammars.DetectLanguage("x.rs")
 	if e == nil {
 		t.Skip("rust 语法未注册")
 	}
-	lang := e.Language()
-	p := gts.NewParser(lang)
-	if micros > 0 {
-		p.SetTimeoutMicros(micros)
-	}
-	tree, err := p.Parse([]byte(src))
+	tree, err := parseWithEarlyEOF(gts.NewParser(e.Language()), []byte(truncTestSrc))
 	if err != nil || tree == nil {
-		t.Fatalf("Parse 失败: err=%v tree=%v", err, tree)
+		t.Fatalf("截断应返回树和 nil 错误, got tree=%v err=%v", tree, err)
 	}
-	tg, err := gts.NewTagger(lang, grammars.ResolveTagsQuery(*e))
+	defer tree.Release()
+	if rt := tree.ParseRuntime(); !rt.TokenSourceEOFEarly {
+		t.Fatalf("未触发提前 EOF: %v", rt.StopReason)
+	}
+	tg, err := gts.NewTagger(e.Language(), grammars.ResolveTagsQuery(*e))
 	if err != nil {
-		t.Fatalf("NewTagger 失败: %v", err)
+		t.Fatal(err)
 	}
+	defs := 0
 	for _, tag := range tg.TagTree(tree) {
 		if strings.HasPrefix(tag.Kind, "definition.") {
 			defs++
 		}
 	}
-	return defs, tree.ParseRuntime()
-}
-
-// TestTruncatedParse_IsSilent 钉住"截断是静默的"这个前提 —— 修复正是冲它去的。
-// 这条一旦失败(库开始返回 err 或标 HasError),说明可以简化上面的判断。
-func TestTruncatedParse_IsSilent(t *testing.T) {
-	defsFull, rtFull := parseRustWith(t, truncTestSrc, 0)
-	if defsFull < 3 {
-		t.Fatalf("不设预算时应解析出全部定义, got %d", defsFull)
+	if tree.RootNode().HasError() {
+		t.Fatal("样例应生成无语法错误的残缺树")
 	}
-	if rtFull.StopReason != gts.ParseStopAccepted {
-		t.Fatalf("不设预算时应正常结束, got %v", rtFull.StopReason)
+	if defs == 0 || defs >= 3 {
+		t.Fatalf("截断树应保留部分定义，got %d", defs)
 	}
-
-	// 掐到极小 → 必然截断
-	defsCut, rtCut := parseRustWith(t, truncTestSrc, 50)
-	if rtCut.StopReason == gts.ParseStopAccepted {
-		t.Skip("50µs 未能触发截断(机器太快),跳过")
-	}
-	if defsCut >= defsFull {
-		t.Errorf("截断后符号数应减少: 完整 %d, 截断 %d", defsFull, defsCut)
-	}
-	// 这才是坑所在:err 和 HasError 都干净,只有 StopReason 说了实话
-	t.Logf("截断时 StopReason=%v Truncated=%v —— 而 Parse 的 err 为 nil",
-		rtCut.StopReason, rtCut.Truncated)
 }
 
 // TestParse_RejectsTruncatedTree 核心断言:解析被掐断时,tsParser.Parse 必须返回空结果,
@@ -98,10 +69,7 @@ func TestParse_RejectsTruncatedTree(t *testing.T) {
 	if grammars.DetectLanguage("x.rs") == nil {
 		t.Skip("rust 语法未注册")
 	}
-	p := parserFor("x.rs")
-	if p == nil {
-		t.Skip("rust parser 未注册")
-	}
+	p := newTreeSitterParser()
 
 	// 正常预算:应拿到全部符号
 	res, err := p.Parse("x.rs", []byte(truncTestSrc))
@@ -113,16 +81,13 @@ func TestParse_RejectsTruncatedTree(t *testing.T) {
 	}
 	full := len(res.Symbols)
 
-	// 把预算压到必然截断:期望"整份丢弃"而不是"残缺入库"
 	before := TruncatedParses()
-	restore := setParseBudgetForTest(50 * time.Microsecond)
-	res2, err2 := p.Parse("x.rs", []byte(truncTestSrc))
-	restore()
+	res2, err2 := p.parseWith("x.rs", []byte(truncTestSrc), parseWithEarlyEOF)
 
 	if err2 != nil {
 		t.Fatalf("截断不该以 error 形式返回(与既有超时处置一致): %v", err2)
 	}
-	if len(res2.Symbols) != 0 {
+	if len(res2.Symbols) != 0 || len(res2.Refs) != 0 || len(res2.Edges) != 0 {
 		t.Errorf("解析被掐断时必须整份丢弃,got %d 个符号(完整时 %d)——"+
 			"半份符号会让 CodeGraph 自信地答『查不到』,比返回空更糟", len(res2.Symbols), full)
 	}
@@ -154,11 +119,4 @@ func TestParseTimeout_ScalesWithSize(t *testing.T) {
 	if got := parseTimeout(maxFileSize); got > 15*time.Second {
 		t.Errorf("最大文件的预算 %v 过大,后台索引会被单文件拖太久", got)
 	}
-}
-
-// setParseBudgetForTest 临时把解析预算改成固定值,返回还原函数。
-func setParseBudgetForTest(d time.Duration) func() {
-	prev := parseBudgetOverride.Load()
-	parseBudgetOverride.Store(int64(d))
-	return func() { parseBudgetOverride.Store(prev) }
 }

@@ -210,6 +210,19 @@ func TestLSPRequestTimeoutAndCrash(t *testing.T) {
 		t.Fatal(msg)
 	}
 	edit("crash")
+	// The request can return before the worker observes the pipe closing.
+	// Wait for retirement before checking the public report and retry behavior.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		status := semantic.manager.Status()
+		if len(status) == 1 && status[0].Phase == "backoff" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected backoff after crash, got %+v (starts=%d)", status, starts.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if report := lspProjects(t.Context(), "", 10); !strings.Contains(report.Output, "backoff queued=0 retry=") || starts.Load() != 1 {
 		t.Fatal(report)
 	}
