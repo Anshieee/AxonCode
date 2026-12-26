@@ -84,6 +84,35 @@ func TestClampToolOutput_UTF8Boundary(t *testing.T) {
 	}
 }
 
+func TestClampTurnToolOutput_TightBudget(t *testing.T) {
+	const notice = "\n\n[…Bash 的工具输出已截断。请缩小范围或分批重试。]"
+	long := strings.Repeat("x", len(notice)+1)
+	for _, tc := range []struct {
+		remaining   int
+		input, want string
+	}{
+		{0, long, ""},
+		{1, long, "."},
+		{2, long, ".."},
+		{3, long, "…"},
+		{6, "0 errors in module A, 3 errors in module B", "0 e…"},
+		{10, long, "xxxxxxx…"},
+		{len(notice), long, notice},
+		{6, "中文", "中文"},
+		{6, "🙂🙂", "   …"},
+	} {
+		spent := maxToolOutputBytesPerTurn - tc.remaining
+		before := spent
+		got := clampTurnToolOutput("Bash", tc.input, &spent)
+		if got != tc.want || spent-before != len(got) || spent > maxToolOutputBytesPerTurn {
+			t.Errorf("remaining=%d: got %q (charged %d), want %q", tc.remaining, got, spent-before, tc.want)
+		}
+		if next := clampTurnToolOutput("Bash", long, &spent); next != "" {
+			t.Errorf("remaining=%d: unexpected additional result %q", tc.remaining, next)
+		}
+	}
+}
+
 func TestClampTurnToolOutput_AggregateCap(t *testing.T) {
 	// 模拟一轮里并发多条工具结果:单条都 ≤96KB(过了 clampToolOutput),
 	// 但合计要被「本轮合计上限」收口。

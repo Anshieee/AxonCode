@@ -52,10 +52,16 @@ func truncateToolOutput(name, out string, limit int) string {
 		return out
 	}
 	notice := fmt.Sprintf("\n\n[…%s 的工具输出已截断。请缩小范围或分批重试。]", strings.ToValidUTF8(name, "\uFFFD"))
-	if len(notice) >= limit {
-		return utf8Prefix(out, limit)
+	if len(notice) > limit {
+		notice = "…"
+		if limit < len(notice) {
+			return strings.Repeat(".", limit)
+		}
 	}
-	return utf8Prefix(out, limit-len(notice)) + notice
+	room := limit - len(notice)
+	prefix := utf8Prefix(out, room)
+	// 字符边界回退留下的 1～3 字节用空格补齐，避免下一条结果再次追加截断标识。
+	return prefix + strings.Repeat(" ", room-len(prefix)) + notice
 }
 
 // utf8Prefix cuts valid UTF-8 without splitting the last rune.
